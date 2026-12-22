@@ -1,0 +1,8 @@
+# malformed mod event: missing closing brace
+modtest.0002 = {
+	trigger = {
+		is_ruler = yes
+	}
+	immediate = {
+		add_gold = 5
+	}

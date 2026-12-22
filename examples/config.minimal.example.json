@@ -1,0 +1,9 @@
+{
+  "allowed_dirs": [
+    {
+      "path": "C:/Users/YourName/Documents/Paradox Interactive/Crusader Kings III/mod/my_mod",
+      "writable": true,
+      "label": "my_mod"
+    }
+  ]
+}

@@ -1,0 +1,24 @@
+# Scripted trigger definitions and a few usages.
+scripted_triggers = {
+	is_adult_ruler_trigger = {
+		is_ruler = yes
+		age >= 16
+	}
+	has_brave_or_diligent_trigger = {
+		OR = {
+			has_trait = brave
+			has_trait = diligent
+		}
+	}
+}
+
+example.0003 = {
+	trigger = {
+		is_adult_ruler_trigger = yes
+		has_brave_or_diligent_trigger = yes
+		custom_description = {
+			text = "example.0003.tt"
+			has_brave_or_diligent_trigger = yes
+		}
+	}
+}

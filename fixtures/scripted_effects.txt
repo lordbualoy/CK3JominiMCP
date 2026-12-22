@@ -1,0 +1,28 @@
+# Scripted effect definitions and a few usages.
+scripted_effects = {
+	# A reusable effect; keep the indentation in this file exactly as written.
+	grant_knighthood_effect = {
+		if = {
+			limit = { is_ruler = yes }
+			add_prestige = 100
+		}
+		# Nested effect call using a block value.
+		my_custom_effect = {
+			amount = 5
+		}
+	}
+	my_custom_effect = {
+		add_piety = 10
+	}
+}
+
+example.0002 = {
+	immediate = {
+		my_custom_effect = yes
+		grant_knighthood_effect = yes
+	}
+	option = {
+		name = "example.0002.a"
+		my_custom_effect = yes
+	}
+}

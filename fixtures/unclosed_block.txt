@@ -1,0 +1,5 @@
+# malformed fixture: the outer block is never closed
+example.9999 = {
+	option = {
+		name = "example.9999.a"
+	}

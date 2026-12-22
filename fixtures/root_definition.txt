@@ -1,0 +1,10 @@
+# Root-level block definition plus syntactic usages.
+root_effect = {
+	add_gold = 1
+}
+usage = {
+	root_effect = yes
+}
+weird = {
+	root_effect = 42
+}

@@ -1,0 +1,26 @@
+# Example CK3 event used by parser, inspector and editor tests.
+namespace = example
+
+example.0001 = {
+	desc = "A quiet morning in the keep."
+
+	# Root scope is the landed ruler.
+	trigger = {
+		is_ruler = yes
+		age >= 16
+		NOT = { has_trait = craven }
+	}
+	immediate = {
+		add_gold = 25
+		if = {
+			limit = { has_trait = brave }
+			add_prestige = 50
+		}
+	}
+	option = {
+		name = "example.0001.a"
+		custom_tooltip = "Go riding"
+		stress_change = 5
+		ai_chance = { base = 10 }
+	}
+}

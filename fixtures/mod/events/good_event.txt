@@ -1,0 +1,12 @@
+# Mod event with a Windows-1252 string
+namespace = modtest
+
+modtest.0001 = {
+	desc = "A café morning."
+	trigger = {
+		is_ruler = yes
+	}
+	immediate = {
+		add_gold = 10
+	}
+}

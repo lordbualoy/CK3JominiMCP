@@ -1,0 +1,15 @@
+# Duplicate keys and repeated fields for inspection tests.
+color = 1
+color = 2
+block = {
+	item = first
+	item = second
+	other ?= maybe
+	nested = {
+		item = inner
+	}
+}
+block = {
+	item = third
+}
+code = { first = 1 second = 2 }

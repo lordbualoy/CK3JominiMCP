@@ -1,0 +1,6 @@
+# Mod scripted effects
+scripted_effects = {
+	mod_grant_gold_effect = {
+		add_gold = 15
+	}
+}

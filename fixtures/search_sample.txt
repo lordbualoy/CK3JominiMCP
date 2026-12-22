@@ -1,0 +1,8 @@
+# secret_token appears only in this comment line
+description = "a string with secret_token and \"escaped quotes\""
+plain = secret_token
+quoted_key = yes
+"quoted key" = value
+# alpha-only comment marker: zanzibar
+alpha = "zanzibar"
+beta = other

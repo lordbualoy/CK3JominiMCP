@@ -1,0 +1,7 @@
+# CRLF fixture
+nested = {
+	first = 1
+	second = {
+		deep = yes
+	}
+}

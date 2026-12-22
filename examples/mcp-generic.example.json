@@ -1,0 +1,15 @@
+{
+  "mcpServers": {
+    "ck3-jomini": {
+      "command": "C:/Tools/ck3-jomini-mcp/target/release/ck3-jomini-mcp.exe",
+      "args": [
+        "--config",
+        "C:/Users/YourName/Documents/ck3-mcp-config.json"
+      ],
+      "env": {
+        "CK3_MCP_MOD_DIRS": "C:/Users/YourName/Documents/Paradox Interactive/Crusader Kings III/mod/my_mod",
+        "CK3_MCP_VANILLA_DIR": "C:/Program Files (x86)/Steam/steamapps/common/Crusader Kings III/game"
+      }
+    }
+  }
+}

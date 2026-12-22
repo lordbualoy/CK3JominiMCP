@@ -1,0 +1,6 @@
+# Empty blocks of various shapes.
+empty = { }
+nested = { inner = { } }
+placeholder = {
+}
+with_content = { a = 1 }

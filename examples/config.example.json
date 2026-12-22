@@ -1,0 +1,20 @@
+{
+  "allowed_dirs": [
+    {
+      "path": "C:/Users/YourName/Documents/Paradox Interactive/Crusader Kings III/mod/my_mod",
+      "writable": true,
+      "label": "my_mod"
+    },
+    {
+      "path": "C:/Program Files (x86)/Steam/steamapps/common/Crusader Kings III/game",
+      "writable": false,
+      "label": "vanilla"
+    }
+  ],
+  "max_open_documents": 32,
+  "max_total_cache_bytes": 134217728,
+  "idle_expiration_secs": 1800,
+  "max_file_size_bytes": 33554432,
+  "max_result_limit": 5000,
+  "default_extensions": ["txt"]
+}
