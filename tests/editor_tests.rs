@@ -17,6 +17,10 @@ fn root_text(manager: &ck3_jomini_mcp::DocumentManager, doc: &str) -> String {
             entry_id: None,
             block_path: None,
             include_text: None,
+            start: None,
+            end: None,
+            selector: None,
+            version: None,
         },
     );
     ok(&response)["text"].as_str().unwrap().to_string()

@@ -50,6 +50,10 @@ fn root_text(manager: &DocumentManager, document_id: &str) -> String {
             entry_id: None,
             block_path: None,
             include_text: None,
+            start: None,
+            end: None,
+            selector: None,
+            version: None,
         },
     );
     ok(&response)["text"].as_str().unwrap().to_string()
@@ -758,7 +762,8 @@ fn stdio_server_serves_mcp_tools_survives_malformed_input_and_warns_without_auto
         "method": "notifications/initialized"
     }));
 
-    // 2. tools/list returns exactly the 24 required tools.
+    // 2. tools/list returns every required tool (the original 24 plus the
+    //    root-aware, source-edit, entry, stitching and diff extensions).
     session.send(&serde_json::json!({
         "jsonrpc": "2.0",
         "id": 2,
@@ -768,7 +773,7 @@ fn stdio_server_serves_mcp_tools_survives_malformed_input_and_warns_without_auto
     let list = session.read_response(2);
     assert!(list.get("error").is_none(), "tools/list failed: {list}");
     let tools = list["result"]["tools"].as_array().expect("tools array");
-    assert_eq!(tools.len(), 24);
+    assert_eq!(tools.len(), 41);
     let mut names: Vec<String> = tools
         .iter()
         .map(|tool| tool["name"].as_str().expect("tool name").to_string())
@@ -799,6 +804,23 @@ fn stdio_server_serves_mcp_tools_survives_malformed_input_and_warns_without_auto
         "get_entry_context",
         "validate_syntax",
         "validate_mod_files",
+        "create_document",
+        "list_open_documents",
+        "list_entries",
+        "inspect_node",
+        "search_documents",
+        "find_effect_usages",
+        "find_trigger_usages",
+        "replace_source_range",
+        "insert_source_text",
+        "delete_source_range",
+        "copy_entry",
+        "replace_entry",
+        "stitch_entry",
+        "stitch_mod_directory",
+        "get_stitch_status",
+        "diff_documents",
+        "diff_entries",
     ];
     expected.sort();
     assert_eq!(names, expected);

@@ -8,11 +8,27 @@ use std::fmt;
 #[serde(rename_all = "SCREAMING_SNAKE_CASE")]
 pub enum ErrorCode {
     DocumentNotFound,
+    DocumentNotOpen,
     DocumentAlreadyOpen,
     DocumentDirty,
     DocumentNotDirty,
+    DocumentStale,
     DocumentVersionConflict,
     ExternalModification,
+    RootNotFound,
+    RootReadOnly,
+    PathOutsideRoot,
+    FileAlreadyExists,
+    ParseError,
+    InvalidSourceRange,
+    StaleSourceRange,
+    EntryAmbiguous,
+    DuplicateEntry,
+    DestinationEntryNotFound,
+    WriteFailed,
+    ValidationFailed,
+    UnsupportedFileType,
+    StitchFailed,
     TransactionNotFound,
     TransactionStale,
     SyntaxError,
@@ -37,11 +53,27 @@ impl ErrorCode {
     pub fn as_str(self) -> &'static str {
         match self {
             ErrorCode::DocumentNotFound => "DOCUMENT_NOT_FOUND",
+            ErrorCode::DocumentNotOpen => "DOCUMENT_NOT_OPEN",
             ErrorCode::DocumentAlreadyOpen => "DOCUMENT_ALREADY_OPEN",
             ErrorCode::DocumentDirty => "DOCUMENT_DIRTY",
             ErrorCode::DocumentNotDirty => "DOCUMENT_NOT_DIRTY",
+            ErrorCode::DocumentStale => "DOCUMENT_STALE",
             ErrorCode::DocumentVersionConflict => "DOCUMENT_VERSION_CONFLICT",
             ErrorCode::ExternalModification => "EXTERNAL_MODIFICATION",
+            ErrorCode::RootNotFound => "ROOT_NOT_FOUND",
+            ErrorCode::RootReadOnly => "ROOT_READ_ONLY",
+            ErrorCode::PathOutsideRoot => "PATH_OUTSIDE_ROOT",
+            ErrorCode::FileAlreadyExists => "FILE_ALREADY_EXISTS",
+            ErrorCode::ParseError => "PARSE_ERROR",
+            ErrorCode::InvalidSourceRange => "INVALID_SOURCE_RANGE",
+            ErrorCode::StaleSourceRange => "STALE_SOURCE_RANGE",
+            ErrorCode::EntryAmbiguous => "ENTRY_AMBIGUOUS",
+            ErrorCode::DuplicateEntry => "DUPLICATE_ENTRY",
+            ErrorCode::DestinationEntryNotFound => "DESTINATION_ENTRY_NOT_FOUND",
+            ErrorCode::WriteFailed => "WRITE_FAILED",
+            ErrorCode::ValidationFailed => "VALIDATION_FAILED",
+            ErrorCode::UnsupportedFileType => "UNSUPPORTED_FILE_TYPE",
+            ErrorCode::StitchFailed => "STITCH_FAILED",
             ErrorCode::TransactionNotFound => "TRANSACTION_NOT_FOUND",
             ErrorCode::TransactionStale => "TRANSACTION_STALE",
             ErrorCode::SyntaxError => "SYNTAX_ERROR",
@@ -134,6 +166,16 @@ impl AppError {
             format!("document '{id}' is not open in the document cache"),
         )
         .with_details(serde_json::json!({ "document_id": id }))
+    }
+
+    /// Re-label a legacy `DOCUMENT_NOT_FOUND` as the specification's
+    /// `DOCUMENT_NOT_OPEN` for newer tools while leaving every other error
+    /// untouched.
+    pub fn map_document_not_open(mut self) -> Self {
+        if self.code == ErrorCode::DocumentNotFound {
+            self.code = ErrorCode::DocumentNotOpen;
+        }
+        self
     }
 }
 

@@ -2,6 +2,7 @@
 //! trigger usage, entry references and entry context.
 
 pub mod context;
+pub mod documents;
 pub mod references;
 pub mod scope;
 pub mod syntax_search;
@@ -10,6 +11,11 @@ pub mod text;
 pub use context::{
     AncestorInfo, EntryContextData, GetEntryContextArgs, SiblingContext, SourceContext,
     get_entry_context,
+};
+pub use documents::{
+    BatchUsageFileGroup, BatchUsageMatch, BatchUsageNameGroup, BatchUsageSearchArgs,
+    BatchUsageSearchData, DocumentSearchFileGroup, DocumentSearchMatch, SearchDocumentsArgs,
+    SearchDocumentsData, TopLevelRef, find_effect_usages, find_trigger_usages, search_documents,
 };
 pub use references::{
     FindEntryReferencesArgs, FindEntryReferencesData, ReferenceMatch, find_entry_references,

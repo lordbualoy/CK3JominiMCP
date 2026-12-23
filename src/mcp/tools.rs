@@ -6,14 +6,27 @@
 
 use crate::document::manager::DocumentManager;
 use crate::editor::operations::EditOperation;
+use crate::entry_ops::{
+    CopyEntryArgs, EntrySelector, ReplaceEntryArgs, SelectedEntry, list_top_level_entries,
+    resolve_top_level_selector,
+};
+use crate::inspector::entries::{
+    SegmentSpec, canonical_entry_segment, parse_segment, resolve_entry,
+};
+use crate::inspector::views::build_item_view;
 use crate::inspector::{
     CompareEntriesArgs, FindKeyArgs, GetFileOutlineArgs, GetSourceRangeArgs, InspectBlockArgs,
-    InspectEntryArgs, ListFieldsArgs,
+    InspectEntryArgs, ItemView, ListFieldsArgs,
 };
 use crate::mcp::ToolResponse;
+use crate::search::documents::{BatchUsageSearchArgs, BatchUsageSearchData, SearchDocumentsArgs};
 use crate::search::{
     FindEntryReferencesArgs, GetEntryContextArgs, ScopeInfo, SearchScriptArgs, UsageSearchArgs,
 };
+use crate::source_edit::{
+    DeleteSourceRangeArgs, InsertSourceTextArgs, ReplaceSourceRangeArgs, SourceEditResponse,
+};
+use crate::stitch::{GetStitchStatusArgs, StitchEntryArgs, StitchManifest, StitchModDirectoryArgs};
 use crate::validator::{ParseFileArgs, ValidateModFilesArgs, ValidateSyntaxArgs};
 use schemars::JsonSchema;
 use serde::{Deserialize, Serialize};
@@ -24,8 +37,12 @@ use serde::{Deserialize, Serialize};
 
 #[derive(Debug, Clone, Deserialize, JsonSchema)]
 pub struct OpenDocumentArgs {
-    /// Path to a CK3 script file inside an allowed directory.
+    /// Path to a CK3 script file inside an allowed directory. When `root` is
+    /// supplied this is interpreted as a path relative to that named root.
     pub path: String,
+    /// Optional named root (`vanilla`, `mod`, `modded_vanilla`).
+    #[serde(default, alias = "root_name")]
+    pub root: Option<String>,
     /// Open as read-only even when the containing root is writable (default false).
     #[serde(default)]
     pub read_only: Option<bool>,
@@ -36,7 +53,7 @@ pub struct CloseDocumentArgs {
     /// Document identifier returned by `open_document`.
     pub document_id: String,
     /// Explicitly allow closing a dirty document and losing unsaved changes (default false).
-    #[serde(default)]
+    #[serde(default, alias = "discard")]
     pub discard_unsaved: Option<bool>,
 }
 
@@ -45,8 +62,54 @@ pub struct ReloadDocumentArgs {
     /// Document identifier returned by `open_document`.
     pub document_id: String,
     /// Explicitly allow reloading a dirty document and losing unsaved changes (default false).
-    #[serde(default)]
+    #[serde(default, alias = "discard")]
     pub discard_unsaved: Option<bool>,
+}
+
+#[derive(Debug, Clone, Default, Deserialize, JsonSchema)]
+pub struct ListOpenDocumentsArgs {}
+
+#[derive(Debug, Clone, Default, Deserialize, JsonSchema)]
+pub struct CreateDocumentArgs {
+    /// Writable named root.
+    #[serde(alias = "root_name")]
+    pub root: String,
+    /// Path relative to the root.
+    pub path: String,
+    /// Overwrite an existing file (default false => FILE_ALREADY_EXISTS).
+    #[serde(default)]
+    pub overwrite: Option<bool>,
+    /// Optional initial file content.
+    #[serde(default, alias = "content", alias = "text", alias = "initial_text")]
+    pub initial_content: Option<String>,
+}
+
+#[derive(Debug, Clone, Deserialize, JsonSchema)]
+pub struct ListEntriesArgs {
+    pub document_id: String,
+}
+
+#[derive(Debug, Clone, Default, Deserialize, JsonSchema)]
+pub struct InspectNodeArgs {
+    pub document_id: String,
+    /// Stable top-level selector `{key, occurrence}`.
+    #[serde(default)]
+    pub selector: Option<EntrySelector>,
+    /// Alternative entry_id (`root/...`).
+    #[serde(default)]
+    pub entry_id: Option<String>,
+    /// Optional nested key path segments below the selected entry.
+    #[serde(default)]
+    pub key_path: Option<Vec<String>>,
+    /// Optional slash/dot separated nested key path.
+    #[serde(default, alias = "node_path")]
+    pub path: Option<String>,
+    #[serde(default)]
+    pub depth: Option<usize>,
+    #[serde(default)]
+    pub include_source: Option<bool>,
+    #[serde(default)]
+    pub max_items_per_block: Option<usize>,
 }
 
 #[derive(Debug, Clone, Deserialize, JsonSchema)]
@@ -162,7 +225,11 @@ fn truncation_note(returned: usize, total: usize, truncated: bool) -> String {
 // ----------------------------------------------------------------------
 
 pub fn open_document(manager: &DocumentManager, args: &OpenDocumentArgs) -> ToolResponse {
-    match manager.open_document(&args.path, args.read_only) {
+    let opened = match args.root.as_deref() {
+        Some(root) => manager.open_document_in_root(root, &args.path, args.read_only),
+        None => manager.open_document(&args.path, args.read_only),
+    };
+    match opened {
         Ok(result) => {
             let message = if result.already_open {
                 format!(
@@ -262,6 +329,230 @@ pub fn get_document_status(
         }
         Err(error) => ToolResponse::failure(&error),
     }
+}
+
+pub fn create_document(manager: &DocumentManager, args: &CreateDocumentArgs) -> ToolResponse {
+    let content = args.initial_content.as_deref().map(str::as_bytes);
+    match manager.create_document(
+        &args.root,
+        &args.path,
+        args.overwrite.unwrap_or(false),
+        content,
+    ) {
+        Ok(result) => {
+            let message = format!(
+                "created document '{}' at version {} in root '{}' ({})",
+                result.document_id, result.version, args.root, result.path
+            );
+            ToolResponse::success(message)
+                .data(&result)
+                .document_id(result.document_id.clone())
+                .version(result.version)
+                .path(result.path.clone())
+        }
+        Err(error) => ToolResponse::failure(&error),
+    }
+}
+
+pub fn list_open_documents(
+    manager: &DocumentManager,
+    _args: &ListOpenDocumentsArgs,
+) -> ToolResponse {
+    let documents = manager.list_open_documents();
+    let count = documents.len();
+    let message = format!("{count} document(s) are currently open");
+    ToolResponse::success(message).data_value(serde_json::json!({
+        "count": count,
+        "documents": documents,
+    }))
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct ListEntriesData {
+    pub document_id: String,
+    pub version: u64,
+    pub path: String,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub root: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub relative_path: Option<String>,
+    pub entry_count: usize,
+    pub entries: Vec<SelectedEntry>,
+}
+
+pub fn list_entries(manager: &DocumentManager, args: &ListEntriesArgs) -> ToolResponse {
+    match manager
+        .with_document_read(&args.document_id, |session| {
+            let entries = list_top_level_entries(&session.state);
+            Ok(ListEntriesData {
+                document_id: session.document_id.clone(),
+                version: session.version,
+                path: session.display_path.clone(),
+                root: session.root_name.clone(),
+                relative_path: session.relative_path.clone(),
+                entry_count: entries.len(),
+                entries,
+            })
+        })
+        .map_err(crate::mcp::errors::AppError::map_document_not_open)
+    {
+        Ok(data) => {
+            let message = format!(
+                "document '{}' has {} top-level entries",
+                data.document_id, data.entry_count
+            );
+            ToolResponse::success(message)
+                .data(&data)
+                .document_id(data.document_id.clone())
+                .version(data.version)
+                .path(data.path.clone())
+        }
+        Err(error) => ToolResponse::failure(&error),
+    }
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct InspectNodeData {
+    pub entry_id: String,
+    pub parent_entry_id: String,
+    pub path: Vec<String>,
+    pub range: crate::parser::diagnostics::RangeJson,
+    pub item: ItemView,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub selector: Option<EntrySelector>,
+}
+
+pub fn inspect_node(manager: &DocumentManager, args: &InspectNodeArgs) -> ToolResponse {
+    if args.selector.is_some() && args.entry_id.is_some() {
+        return ToolResponse::failure(&crate::mcp::errors::AppError::invalid_params(
+            "specify only one of selector and entry_id",
+        ));
+    }
+    let depth = args.depth.unwrap_or(2).min(16);
+    let include_source = args.include_source.unwrap_or(true);
+    let upper = manager.config().max_result_limit.max(1);
+    let max_items = args.max_items_per_block.unwrap_or(200).clamp(1, upper);
+    let result = manager
+        .with_document_read(&args.document_id, |session| {
+            let state = &session.state;
+            let selected = if let Some(selector) = &args.selector {
+                Some(resolve_top_level_selector(state, selector).map_err(|error| {
+                    error.with_document_meta(
+                        &session.document_id,
+                        session.version,
+                        &session.display_path,
+                    )
+                })?)
+            } else {
+                None
+            };
+            let path_only = args
+                .path
+                .as_deref()
+                .is_some_and(|path| !path.trim().is_empty());
+            let key_path_only = args
+                .key_path
+                .as_ref()
+                .is_some_and(|segments| !segments.is_empty());
+            let mut entry_id = if let Some(selected) = &selected {
+                selected.entry_id.clone()
+            } else if let Some(entry_id) =
+                args.entry_id.as_deref().filter(|id| !id.trim().is_empty())
+            {
+                entry_id.trim().to_string()
+            } else if path_only || key_path_only {
+                "root".to_string()
+            } else {
+                return Err(crate::mcp::errors::AppError::invalid_params(
+                    "selector, entry_id or path is required",
+                )
+                .with_details(serde_json::json!({
+                    "document_id": session.document_id,
+                    "version": session.version,
+                    "path": session.display_path,
+                })));
+            };
+            if entry_id == "root" && !path_only && !key_path_only {
+                return Err(crate::mcp::errors::AppError::invalid_params(
+                    "entry_id 'root' identifies the whole document; use inspect_block, get_file_outline or pass path",
+                ));
+            }
+            if let Some(key_path) = &args.key_path {
+                for segment in key_path {
+                    let spec = parse_segment(segment).map_err(|error| {
+                        error.with_document_meta(
+                            &session.document_id,
+                            session.version,
+                            &session.display_path,
+                        )
+                    })?;
+                    append_segment(&mut entry_id, &spec);
+                }
+            }
+            if let Some(path) = args.path.as_deref().filter(|path| !path.trim().is_empty()) {
+                let parts: Vec<&str> = if path.contains('/') {
+                    path.split('/').collect()
+                } else {
+                    path.split('.').collect()
+                };
+                for segment in parts {
+                    if segment.is_empty() || segment == "root" {
+                        continue;
+                    }
+                    let spec = parse_segment(segment).map_err(|error| {
+                        error.with_document_meta(
+                            &session.document_id,
+                            session.version,
+                            &session.display_path,
+                        )
+                    })?;
+                    append_segment(&mut entry_id, &spec);
+                }
+            }
+            let resolved = resolve_entry(state, &entry_id).map_err(|error| {
+                error.with_document_meta(&session.document_id, session.version, &session.display_path)
+            })?;
+            let view = build_item_view(
+                state,
+                &resolved.item,
+                &resolved.info,
+                depth,
+                max_items,
+                include_source,
+            );
+            Ok(InspectNodeData {
+                entry_id: resolved.entry_id,
+                parent_entry_id: resolved.parent_entry_id,
+                path: resolved.user_path,
+                range: resolved.info.range,
+                item: view,
+                selector: selected.map(|entry| entry.selector()),
+            })
+        })
+        .map_err(crate::mcp::errors::AppError::map_document_not_open);
+    match result {
+        Ok(data) => {
+            let message = format!(
+                "node '{}' of document '{}': {}",
+                data.entry_id, args.document_id, data.item.value_kind
+            );
+            let response = ToolResponse::success(message)
+                .data(&data)
+                .document_id(args.document_id.clone())
+                .entry_id(data.entry_id.clone());
+            with_status_meta(response, manager, &args.document_id)
+        }
+        Err(error) => ToolResponse::failure(&error),
+    }
+}
+
+fn append_segment(entry_id: &mut String, spec: &SegmentSpec) {
+    let segment = match spec {
+        SegmentSpec::Index(index) => format!("#{index}"),
+        SegmentSpec::Key { key, occurrence } => canonical_entry_segment(key, *occurrence),
+    };
+    entry_id.push('/');
+    entry_id.push_str(&segment);
 }
 
 // ----------------------------------------------------------------------
@@ -865,6 +1156,291 @@ pub fn get_entry_context(manager: &DocumentManager, args: &GetEntryContextArgs) 
                 .document_id(args.document_id.clone())
                 .entry_id(entry_id);
             with_status_meta(response, manager, &args.document_id)
+        }
+        Err(error) => ToolResponse::failure(&error),
+    }
+}
+
+// ----------------------------------------------------------------------
+// Root-aware document search and batch usage search
+// ----------------------------------------------------------------------
+
+pub fn search_documents(manager: &DocumentManager, args: &SearchDocumentsArgs) -> ToolResponse {
+    match crate::search::search_documents(manager, args) {
+        Ok(data) => {
+            let message = if data.match_count == 0 {
+                format!(
+                    "no matches in {} file(s) scanned ({} root(s))",
+                    data.files_scanned,
+                    data.roots.len()
+                )
+            } else {
+                format!(
+                    "found {} match(es) in {} file(s) (returned {}){}",
+                    data.match_count,
+                    data.files_scanned,
+                    data.returned,
+                    if data.truncated { ", truncated" } else { "" }
+                )
+            };
+            ToolResponse::success(message).data(&data)
+        }
+        Err(error) => ToolResponse::failure(&error),
+    }
+}
+
+fn batch_usage_response(
+    manager: &DocumentManager,
+    _args: &BatchUsageSearchArgs,
+    result: Result<BatchUsageSearchData, crate::mcp::errors::AppError>,
+) -> ToolResponse {
+    let _ = manager;
+    match result {
+        Ok(data) => {
+            let message = format!(
+                "found {} {} usage(s) across {} name(s) in {} file(s) (returned {})",
+                data.total_match_count,
+                data.usage_kind,
+                data.names.len(),
+                data.files_scanned,
+                data.total_returned
+            );
+            ToolResponse::success(message).data(&data)
+        }
+        Err(error) => ToolResponse::failure(&error),
+    }
+}
+
+pub fn find_effect_usages(manager: &DocumentManager, args: &BatchUsageSearchArgs) -> ToolResponse {
+    batch_usage_response(
+        manager,
+        args,
+        crate::search::find_effect_usages(manager, args),
+    )
+}
+
+pub fn find_trigger_usages(manager: &DocumentManager, args: &BatchUsageSearchArgs) -> ToolResponse {
+    batch_usage_response(
+        manager,
+        args,
+        crate::search::find_trigger_usages(manager, args),
+    )
+}
+
+// ----------------------------------------------------------------------
+// Exact source-range editing
+// ----------------------------------------------------------------------
+
+fn source_edit_response(
+    manager: &DocumentManager,
+    result: Result<SourceEditResponse, crate::mcp::errors::AppError>,
+) -> ToolResponse {
+    match result {
+        Ok(data) => {
+            let message = if data.changed {
+                format!(
+                    "{} applied to document '{}' in memory: version {} -> {} (dirty={})",
+                    data.operation,
+                    data.document_id,
+                    data.previous_version,
+                    data.version,
+                    data.dirty
+                )
+            } else {
+                format!(
+                    "{} made no change to document '{}' at version {}",
+                    data.operation, data.document_id, data.version
+                )
+            };
+            let response = ToolResponse::success(message)
+                .data(&data)
+                .document_id(data.document_id.clone())
+                .version(data.version);
+            with_status_meta(response, manager, &data.document_id)
+        }
+        Err(error) => ToolResponse::failure(&error),
+    }
+}
+
+pub fn replace_source_range(
+    manager: &DocumentManager,
+    args: &ReplaceSourceRangeArgs,
+) -> ToolResponse {
+    source_edit_response(
+        manager,
+        crate::source_edit::replace_source_range(manager, args),
+    )
+}
+
+pub fn insert_source_text(manager: &DocumentManager, args: &InsertSourceTextArgs) -> ToolResponse {
+    source_edit_response(
+        manager,
+        crate::source_edit::insert_source_text(manager, args),
+    )
+}
+
+pub fn delete_source_range(
+    manager: &DocumentManager,
+    args: &DeleteSourceRangeArgs,
+) -> ToolResponse {
+    source_edit_response(
+        manager,
+        crate::source_edit::delete_source_range(manager, args),
+    )
+}
+
+// ----------------------------------------------------------------------
+// Entry copy / replace
+// ----------------------------------------------------------------------
+
+pub fn copy_entry(manager: &DocumentManager, args: &CopyEntryArgs) -> ToolResponse {
+    match crate::entry_ops::copy_entry(manager, args) {
+        Ok(data) => {
+            let message = format!(
+                "copied entry '{}' from {} to {} ({}; changed={}, version {} -> {})",
+                data.source.entry_id,
+                data.source_root
+                    .as_deref()
+                    .zip(data.source_path.as_deref())
+                    .map(|(root, path)| format!("{root}:{path}"))
+                    .unwrap_or_else(|| data.source.document_id.clone().unwrap_or_default()),
+                data.destination_root
+                    .as_deref()
+                    .zip(data.destination_path.as_deref())
+                    .map(|(root, path)| format!("{root}:{path}"))
+                    .unwrap_or_else(|| data.document_id.clone()),
+                data.destination_behavior,
+                data.changed,
+                data.previous_version,
+                data.version
+            );
+            ToolResponse::success(message)
+                .data(&data)
+                .document_id(data.document_id.clone())
+                .version(data.version)
+                .entry_id(data.destination_entry_id.clone())
+        }
+        Err(error) => ToolResponse::failure(&error),
+    }
+}
+
+pub fn replace_entry(manager: &DocumentManager, args: &ReplaceEntryArgs) -> ToolResponse {
+    match crate::entry_ops::replace_entry(manager, args) {
+        Ok(data) => {
+            let message = format!(
+                "replaced entry '{}' in destination (changed={}, version {} -> {})",
+                data.destination_entry_id, data.changed, data.previous_version, data.version
+            );
+            ToolResponse::success(message)
+                .data(&data)
+                .document_id(data.document_id.clone())
+                .version(data.version)
+                .entry_id(data.destination_entry_id.clone())
+        }
+        Err(error) => ToolResponse::failure(&error),
+    }
+}
+
+// ----------------------------------------------------------------------
+// Stitching
+// ----------------------------------------------------------------------
+
+fn stitch_response(
+    manager: &DocumentManager,
+    result: Result<StitchManifest, crate::mcp::errors::AppError>,
+) -> ToolResponse {
+    let _ = manager;
+    match result {
+        Ok(data) => {
+            let message = format!(
+                "stitch run '{}' {}: {} file(s) processed, {} updated, {} created, {} unchanged, {} skipped, {} error(s) (dry_run={})",
+                data.run_id,
+                data.status,
+                data.summary.files_processed,
+                data.summary.files_updated,
+                data.summary.files_created,
+                data.summary.files_unchanged,
+                data.summary.files_skipped,
+                data.summary.files_with_errors,
+                data.dry_run
+            );
+            ToolResponse::success(message).data(&data)
+        }
+        Err(error) => ToolResponse::failure(&error),
+    }
+}
+
+pub fn stitch_entry(manager: &DocumentManager, args: &StitchEntryArgs) -> ToolResponse {
+    stitch_response(manager, crate::stitch::stitch_entry(manager, args))
+}
+
+pub fn stitch_mod_directory(
+    manager: &DocumentManager,
+    args: &StitchModDirectoryArgs,
+) -> ToolResponse {
+    stitch_response(manager, crate::stitch::stitch_mod_directory(manager, args))
+}
+
+pub fn get_stitch_status(manager: &DocumentManager, args: &GetStitchStatusArgs) -> ToolResponse {
+    stitch_response(manager, crate::stitch::get_stitch_status(manager, args))
+}
+
+// ----------------------------------------------------------------------
+// Source and structural diffs
+// ----------------------------------------------------------------------
+
+pub fn diff_documents(
+    manager: &DocumentManager,
+    args: &crate::diff_ops::DiffDocumentsArgs,
+) -> ToolResponse {
+    match crate::diff_ops::diff_documents(manager, args) {
+        Ok(data) => {
+            let message = if data.identical {
+                "documents are byte-for-byte identical".to_string()
+            } else {
+                format!(
+                    "documents differ: +{} -{} line(s), {} changed region(s){}",
+                    data.additions,
+                    data.deletions,
+                    data.changed_regions.len(),
+                    if data.regions_truncated {
+                        ", truncated"
+                    } else {
+                        ""
+                    }
+                )
+            };
+            ToolResponse::success(message).data(&data)
+        }
+        Err(error) => ToolResponse::failure(&error),
+    }
+}
+
+pub fn diff_entries(
+    manager: &DocumentManager,
+    args: &crate::diff_ops::DiffEntriesArgs,
+) -> ToolResponse {
+    match crate::diff_ops::diff_entries(manager, args) {
+        Ok(data) => {
+            let message = if data.identical_source {
+                format!(
+                    "entries '{}' and '{}' have identical source",
+                    data.left_entry_id, data.right_entry_id
+                )
+            } else if data.identical_structure {
+                format!(
+                    "entries '{}' and '{}' differ in source formatting but are structurally equal",
+                    data.left_entry_id, data.right_entry_id
+                )
+            } else {
+                format!(
+                    "entries '{}' and '{}' differ structurally ({} difference(s))",
+                    data.left_entry_id,
+                    data.right_entry_id,
+                    data.structural_differences.len()
+                )
+            };
+            ToolResponse::success(message).data(&data)
         }
         Err(error) => ToolResponse::failure(&error),
     }

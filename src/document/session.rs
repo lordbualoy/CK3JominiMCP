@@ -46,6 +46,10 @@ pub struct DocumentSession {
     pub display_path: String,
     /// Most specific allowed root (canonical).
     pub root: PathBuf,
+    /// Configured root name (`vanilla`, `mod`, `modded_vanilla`, ...).
+    pub root_name: Option<String>,
+    /// Forward-slash path relative to the root.
+    pub relative_path: Option<String>,
     pub label: Option<String>,
     /// True when writes are refused (read-only root or requested read-only).
     pub read_only: bool,
@@ -62,6 +66,9 @@ pub struct DocumentSession {
     pub last_saved_at: Option<DateTime<Utc>>,
     pub last_synced_at: DateTime<Utc>,
     pub last_synced_source: Arc<[u8]>,
+    /// Content originally loaded from disk when the document was opened or
+    /// last reloaded. Never overwritten by in-memory edits.
+    pub original_source: Arc<[u8]>,
     pub last_synced_hash: ContentHash,
     pub applied_edits: u64,
     pub transactions: HashMap<String, PreparedTransaction>,
@@ -83,11 +90,14 @@ impl DocumentSession {
         let estimated_memory_bytes = state.estimated_memory_bytes();
         let read_only = !resolved.writable || requested_read_only;
         let last_synced_source = state.source.clone();
+        let original_source = state.source.clone();
         Self {
             document_id,
             path: resolved.canonical,
             display_path: resolved.display_path,
             root: resolved.root,
+            root_name: resolved.root_name,
+            relative_path: resolved.relative_path,
             label: resolved.label,
             read_only,
             writable: resolved.writable,
@@ -102,6 +112,7 @@ impl DocumentSession {
             last_saved_at: None,
             last_synced_at: now,
             last_synced_source,
+            original_source,
             last_synced_hash: current_hash,
             applied_edits: 0,
             transactions: HashMap::new(),
@@ -120,6 +131,169 @@ impl DocumentSession {
 
     pub fn size_bytes(&self) -> usize {
         self.state.source.len()
+    }
+
+    pub fn parse_status(&self) -> &'static str {
+        if self.diagnostics_summary.errors == 0 {
+            "ok"
+        } else {
+            "error"
+        }
+    }
+
+    pub fn last_parse_error(&self) -> Option<String> {
+        self.diagnostics
+            .iter()
+            .find(|diagnostic| diagnostic.severity == "error")
+            .map(|diagnostic| diagnostic.message.clone())
+    }
+
+    pub fn top_level_entry_count(&self) -> usize {
+        self.state.tree().ast().items().count()
+    }
+
+    /// Inspect the current on-disk version of the file without mutating the
+    /// document.
+    pub fn disk_state(&self) -> DiskState {
+        match std::fs::read(&self.path) {
+            Ok(bytes) => {
+                let hash = hash_bytes(&bytes);
+                let modified = hash != self.last_synced_hash;
+                DiskState {
+                    exists: true,
+                    content_hash: Some(hash_hex(&hash)),
+                    modified,
+                    stale: modified,
+                }
+            }
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => DiskState {
+                exists: false,
+                content_hash: None,
+                modified: true,
+                stale: true,
+            },
+            Err(_) => DiskState {
+                exists: false,
+                content_hash: None,
+                modified: true,
+                stale: true,
+            },
+        }
+    }
+
+    /// Apply an exact source byte replacement in memory, reparse, validate and
+    /// increment the document version.
+    pub fn apply_source_replace(
+        &mut self,
+        start: usize,
+        end: usize,
+        replacement: &[u8],
+        expected_version: Option<u64>,
+        now: DateTime<Utc>,
+    ) -> Result<SourceEditResult, AppError> {
+        if self.read_only {
+            return Err(self.read_only_error());
+        }
+        if let Some(expected) = expected_version
+            && expected != self.version
+        {
+            return Err(AppError::new(
+                ErrorCode::StaleSourceRange,
+                format!(
+                    "document '{}' is at version {} but the edit expected version {}",
+                    self.document_id, self.version, expected
+                ),
+            )
+            .with_details(serde_json::json!({
+                "expected_version": expected,
+                "current_version": self.version,
+                "reason": "version_changed",
+            }))
+            .with_document_meta(&self.document_id, self.version, &self.display_path));
+        }
+        let len = self.state.source.len();
+        if start > end || end > len {
+            return Err(AppError::new(
+                ErrorCode::InvalidSourceRange,
+                format!(
+                    "source range {start}..{end} is invalid for document '{}' of length {len}",
+                    self.document_id
+                ),
+            )
+            .with_details(serde_json::json!({
+                "start": start,
+                "end": end,
+                "source_length": len,
+            }))
+            .with_document_meta(&self.document_id, self.version, &self.display_path));
+        }
+        let mut proposed = Vec::with_capacity(len - (end - start) + replacement.len());
+        proposed.extend_from_slice(&self.state.source[..start]);
+        proposed.extend_from_slice(replacement);
+        proposed.extend_from_slice(&self.state.source[end..]);
+        let changed = &self.state.source[start..end] != replacement;
+        let proposed_hash = hash_bytes(&proposed);
+        if !changed || proposed_hash == self.current_hash {
+            return Ok(SourceEditResult {
+                document_id: self.document_id.clone(),
+                previous_version: self.version,
+                version: self.version,
+                start,
+                end,
+                replacement_length: replacement.len(),
+                changed: false,
+                dirty: self.dirty,
+                content_hash: hash_hex(&self.current_hash),
+                diagnostics_summary: self.diagnostics_summary,
+                parse_status: self.parse_status().to_string(),
+            });
+        }
+        let proposed_state = ParsedState::parse(proposed);
+        let diagnostics = build_diagnostics(&proposed_state);
+        let summary = summarize(&diagnostics);
+        if crate::parser::diagnostics::introduces_new_errors(&self.diagnostics, &diagnostics) {
+            let errors: Vec<Diagnostic> = diagnostics
+                .iter()
+                .filter(|diagnostic| diagnostic.severity == "error")
+                .cloned()
+                .collect();
+            let first = errors
+                .first()
+                .map(|diagnostic| diagnostic.message.clone())
+                .unwrap_or_else(|| "the edited source contains syntax errors".to_string());
+            return Err(AppError::new(
+                ErrorCode::ValidationFailed,
+                format!("the edit introduces syntax errors and was not applied: {first}"),
+            )
+            .with_details(serde_json::json!({
+                "diagnostics_summary": summary,
+                "errors": errors,
+            }))
+            .with_document_meta(&self.document_id, self.version, &self.display_path));
+        }
+        let previous_version = self.version;
+        self.state = proposed_state;
+        self.current_hash = proposed_hash;
+        self.diagnostics = diagnostics;
+        self.diagnostics_summary = summary;
+        self.version += 1;
+        self.applied_edits += 1;
+        self.last_modified_at = Some(now);
+        self.estimated_memory_bytes = self.state.estimated_memory_bytes();
+        self.refresh_dirty();
+        Ok(SourceEditResult {
+            document_id: self.document_id.clone(),
+            previous_version,
+            version: self.version,
+            start,
+            end,
+            replacement_length: replacement.len(),
+            changed: true,
+            dirty: self.dirty,
+            content_hash: hash_hex(&self.current_hash),
+            diagnostics_summary: self.diagnostics_summary,
+            parse_status: self.parse_status().to_string(),
+        })
     }
 
     pub fn read_only_error(&self) -> AppError {
@@ -379,6 +553,7 @@ impl DocumentSession {
         self.current_hash = hash_bytes(state.source.as_ref());
         self.state = state;
         self.last_synced_source = self.state.source.clone();
+        self.original_source = self.state.source.clone();
         self.last_synced_hash = self.current_hash;
         self.version += 1;
         self.dirty = false;
@@ -439,6 +614,11 @@ impl DocumentSession {
     }
 
     pub fn status(&self, cache: CacheStats, last_accessed_ms: u64) -> DocumentStatus {
+        let disk = self.disk_state();
+        let root_display = self
+            .root_name
+            .clone()
+            .unwrap_or_else(|| display_path(&self.root));
         DocumentStatus {
             document_id: self.document_id.clone(),
             path: self.display_path.clone(),
@@ -446,11 +626,26 @@ impl DocumentSession {
             dirty: self.dirty,
             read_only: self.read_only,
             writable: self.writable,
-            root: display_path(&self.root),
+            root: root_display,
+            root_name: self.root_name.clone(),
+            root_absolute: display_path(&self.root),
+            relative_path: self.relative_path.clone(),
             label: self.label.clone(),
+            open: true,
+            stale: disk.stale,
+            disk_exists: disk.exists,
+            disk_content_hash: disk.content_hash.clone(),
+            last_known_disk_hash: hash_hex(&self.last_synced_hash),
+            original_content_hash: hash_hex(&hash_bytes(self.original_source.as_ref())),
+            original_source_hash: hash_hex(&hash_bytes(self.original_source.as_ref())),
+            parse_status: self.parse_status().to_string(),
+            parse_error: self.last_parse_error(),
+            last_parse_error: self.last_parse_error(),
+            top_level_entry_count: self.top_level_entry_count(),
             size_bytes: self.size_bytes(),
             line_count: self.line_count(),
             current_hash: hash_hex(&self.current_hash),
+            current_source_hash: hash_hex(&self.current_hash),
             last_synced_hash: hash_hex(&self.last_synced_hash),
             opened_at: format_timestamp(&self.opened_at),
             last_accessed_at: ms_to_iso(last_accessed_ms),
@@ -473,15 +668,50 @@ impl DocumentSession {
             line_count: self.line_count(),
             content_hash: hash_hex(&self.current_hash),
             valid: self.diagnostics_summary.errors == 0,
+            parse_status: self.parse_status().to_string(),
+            parse_error: self.last_parse_error(),
+            last_parse_error: self.last_parse_error(),
+            top_level_entry_count: self.top_level_entry_count(),
             diagnostics: self.diagnostics.clone(),
             diagnostics_summary: self.diagnostics_summary,
             already_open,
             read_only: self.read_only,
             writable: self.writable,
-            root: display_path(&self.root),
+            root: self
+                .root_name
+                .clone()
+                .unwrap_or_else(|| display_path(&self.root)),
+            root_name: self.root_name.clone(),
+            root_absolute: display_path(&self.root),
+            relative_path: self.relative_path.clone(),
             label: self.label.clone(),
         }
     }
+}
+
+/// Snapshot of the on-disk state compared with the last synced version.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct DiskState {
+    pub exists: bool,
+    pub content_hash: Option<String>,
+    pub modified: bool,
+    pub stale: bool,
+}
+
+/// Result of an exact source-range edit.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct SourceEditResult {
+    pub document_id: String,
+    pub previous_version: u64,
+    pub version: u64,
+    pub start: usize,
+    pub end: usize,
+    pub replacement_length: usize,
+    pub changed: bool,
+    pub dirty: bool,
+    pub content_hash: String,
+    pub diagnostics_summary: DiagnosticSummary,
+    pub parse_status: String,
 }
 
 /// Result returned by `open_document`.
@@ -500,6 +730,17 @@ pub struct OpenDocumentResult {
     pub read_only: bool,
     pub writable: bool,
     pub root: String,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub root_name: Option<String>,
+    pub root_absolute: String,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub relative_path: Option<String>,
+    pub parse_status: String,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub parse_error: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub last_parse_error: Option<String>,
+    pub top_level_entry_count: usize,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub label: Option<String>,
 }
@@ -567,10 +808,30 @@ pub struct DocumentStatus {
     pub writable: bool,
     pub root: String,
     #[serde(skip_serializing_if = "Option::is_none")]
+    pub root_name: Option<String>,
+    pub root_absolute: String,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub relative_path: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
     pub label: Option<String>,
+    pub open: bool,
+    pub stale: bool,
+    pub disk_exists: bool,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub disk_content_hash: Option<String>,
+    pub last_known_disk_hash: String,
+    pub original_content_hash: String,
+    pub original_source_hash: String,
+    pub parse_status: String,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub parse_error: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub last_parse_error: Option<String>,
+    pub top_level_entry_count: usize,
     pub size_bytes: usize,
     pub line_count: usize,
     pub current_hash: String,
+    pub current_source_hash: String,
     pub last_synced_hash: String,
     pub opened_at: String,
     pub last_accessed_at: String,

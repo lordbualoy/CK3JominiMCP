@@ -1,6 +1,6 @@
 //! Allowed-root path validation and directory enumeration.
 
-use crate::config::{AllowedDirConfig, Config};
+use crate::config::Config;
 use crate::mcp::errors::{AppError, ErrorCode};
 use serde::{Deserialize, Serialize};
 use std::path::{Component, Path, PathBuf};
@@ -23,6 +23,10 @@ pub struct ResolvedPath {
     pub writable: bool,
     pub label: Option<String>,
     pub root: PathBuf,
+    /// Name of the configured root that contains the path, if it is named.
+    pub root_name: Option<String>,
+    /// Forward-slash relative path inside `root`.
+    pub relative_path: Option<String>,
 }
 
 /// Set of canonical allowed directories with read/write policy.
@@ -39,35 +43,30 @@ impl PathPolicy {
             return Err("no allowed directories configured".to_string());
         }
         let mut roots = Vec::new();
-        for AllowedDirConfig {
-            path,
-            writable,
-            label,
-        } in &config.allowed_dirs
-        {
-            let canonical = std::fs::canonicalize(path).map_err(|e| {
+        for dir in &config.allowed_dirs {
+            let canonical = std::fs::canonicalize(&dir.path).map_err(|e| {
                 format!(
                     "allowed directory '{}' cannot be resolved: {e}",
-                    path.display()
+                    dir.path.display()
                 )
             })?;
             let meta = std::fs::metadata(&canonical).map_err(|e| {
                 format!(
                     "allowed directory '{}' cannot be inspected: {e}",
-                    path.display()
+                    dir.path.display()
                 )
             })?;
             if !meta.is_dir() {
                 return Err(format!(
                     "allowed path '{}' is not a directory",
-                    path.display()
+                    dir.path.display()
                 ));
             }
             roots.push(ResolvedRoot {
-                original: path.clone(),
+                original: dir.path.clone(),
                 canonical,
-                writable: *writable,
-                label: label.clone(),
+                writable: dir.is_writable(),
+                label: dir.label.clone(),
             });
         }
         Ok(Self { roots })
@@ -75,6 +74,246 @@ impl PathPolicy {
 
     pub fn roots(&self) -> &[ResolvedRoot] {
         &self.roots
+    }
+
+    /// Look up a named root (`vanilla`, `mod`, `modded_vanilla`, ...).
+    pub fn root_by_name(&self, name: &str) -> Result<&ResolvedRoot, AppError> {
+        let name = name.trim();
+        if name.is_empty() {
+            return Err(
+                AppError::new(ErrorCode::RootNotFound, "root name must not be empty").with_details(
+                    serde_json::json!({
+                        "root": name,
+                        "available_roots": self.root_names(),
+                    }),
+                ),
+            );
+        }
+        self.roots
+            .iter()
+            .find(|root| root.label.as_deref() == Some(name))
+            .ok_or_else(|| {
+                AppError::new(
+                    ErrorCode::RootNotFound,
+                    format!("root '{name}' is not configured"),
+                )
+                .with_details(serde_json::json!({
+                    "root": name,
+                    "available_roots": self.root_names(),
+                }))
+            })
+    }
+
+    pub fn root_names(&self) -> Vec<String> {
+        let mut names: Vec<String> = self
+            .roots
+            .iter()
+            .filter_map(|root| root.label.clone())
+            .collect();
+        names.sort();
+        names.dedup();
+        names
+    }
+
+    fn relative_of(root: &Path, canonical: &Path) -> Option<String> {
+        let rel = canonical.strip_prefix(root).ok()?;
+        let parts: Vec<String> = rel
+            .components()
+            .filter_map(|component| match component {
+                Component::Normal(part) => Some(part.to_string_lossy().into_owned()),
+                _ => None,
+            })
+            .collect();
+        Some(parts.join("/"))
+    }
+
+    /// Resolve a root-relative path that must already exist as a file.
+    pub fn resolve_file_in_root(
+        &self,
+        root_name: &str,
+        relative: &str,
+    ) -> Result<ResolvedPath, AppError> {
+        self.resolve_in_root(root_name, relative, PathExpectation::File, false)
+    }
+
+    /// Resolve a root-relative path that must already exist as a directory.
+    pub fn resolve_dir_in_root(
+        &self,
+        root_name: &str,
+        relative: &str,
+    ) -> Result<ResolvedPath, AppError> {
+        self.resolve_in_root(root_name, relative, PathExpectation::Directory, false)
+    }
+
+    /// Resolve a root-relative path for creation (the target itself may not
+    /// exist yet, but every existing ancestor must stay inside the root and
+    /// must not be a symbolic link).
+    pub fn resolve_new_in_root(
+        &self,
+        root_name: &str,
+        relative: &str,
+        directory: bool,
+    ) -> Result<ResolvedPath, AppError> {
+        let expectation = if directory {
+            PathExpectation::Directory
+        } else {
+            PathExpectation::File
+        };
+        self.resolve_in_root(root_name, relative, expectation, true)
+    }
+
+    fn resolve_in_root(
+        &self,
+        root_name: &str,
+        relative: &str,
+        expectation: PathExpectation,
+        for_create: bool,
+    ) -> Result<ResolvedPath, AppError> {
+        let root = self.root_by_name(root_name)?;
+        let rel = normalize_relative_path(relative)?;
+        if rel.is_empty() && matches!(expectation, PathExpectation::File) {
+            return Err(AppError::new(
+                ErrorCode::PathOutsideRoot,
+                "file path inside a root must not be empty",
+            )
+            .with_details(serde_json::json!({ "root": root_name })));
+        }
+        let mut joined = root.canonical.clone();
+        for segment in rel.split('/').filter(|s| !s.is_empty()) {
+            joined.push(segment);
+        }
+        let exists = std::fs::symlink_metadata(&joined).is_ok();
+        if exists {
+            let symlink_meta = std::fs::symlink_metadata(&joined).map_err(|e| {
+                AppError::new(
+                    ErrorCode::IoError,
+                    format!("cannot inspect '{relative}' in root '{root_name}': {e}"),
+                )
+            })?;
+            if symlink_meta.file_type().is_symlink() {
+                return Err(escape_error(
+                    root_name,
+                    relative,
+                    "target is a symbolic link",
+                ));
+            }
+            let canonical = std::fs::canonicalize(&joined).map_err(|e| {
+                AppError::new(
+                    ErrorCode::IoError,
+                    format!("cannot resolve '{relative}' in root '{root_name}': {e}"),
+                )
+            })?;
+            if !canonical.starts_with(&root.canonical) {
+                return Err(escape_error(root_name, relative, "resolves outside root"));
+            }
+            let meta = std::fs::metadata(&canonical).map_err(|e| {
+                AppError::new(
+                    ErrorCode::IoError,
+                    format!("cannot inspect '{relative}' in root '{root_name}': {e}"),
+                )
+            })?;
+            match expectation {
+                PathExpectation::File if !meta.is_file() => {
+                    return Err(AppError::new(
+                        ErrorCode::InvalidParams,
+                        format!("'{relative}' in root '{root_name}' is not a regular file"),
+                    )
+                    .with_details(serde_json::json!({
+                        "root": root_name,
+                        "relative_path": rel,
+                    })));
+                }
+                PathExpectation::Directory if !meta.is_dir() => {
+                    return Err(AppError::new(
+                        ErrorCode::InvalidParams,
+                        format!("'{relative}' in root '{root_name}' is not a directory"),
+                    )
+                    .with_details(serde_json::json!({
+                        "root": root_name,
+                        "relative_path": rel,
+                    })));
+                }
+                _ => {}
+            }
+            let rel_canonical =
+                Self::relative_of(&root.canonical, &canonical).unwrap_or_else(|| rel.clone());
+            return Ok(ResolvedPath {
+                display_path: display_path(&canonical),
+                canonical,
+                writable: root.writable,
+                label: root.label.clone(),
+                root: root.canonical.clone(),
+                root_name: root.label.clone(),
+                relative_path: Some(rel_canonical),
+            });
+        }
+
+        if !for_create {
+            return Err(AppError::new(
+                ErrorCode::PathNotFound,
+                format!("'{rel}' does not exist in root '{root_name}'"),
+            )
+            .with_details(serde_json::json!({
+                "root": root_name,
+                "relative_path": rel,
+                "path": rel,
+            })));
+        }
+
+        // Validate every existing ancestor: no symlinks, no escapes.
+        let mut current = root.canonical.clone();
+        for segment in rel.split('/').filter(|s| !s.is_empty()) {
+            current.push(segment);
+            match std::fs::symlink_metadata(&current) {
+                Ok(meta) => {
+                    if meta.file_type().is_symlink() {
+                        return Err(escape_error(
+                            root_name,
+                            relative,
+                            "path contains a symbolic link",
+                        ));
+                    }
+                    let canonical = std::fs::canonicalize(&current).map_err(|e| {
+                        AppError::new(
+                            ErrorCode::IoError,
+                            format!("cannot resolve '{relative}' in root '{root_name}': {e}"),
+                        )
+                    })?;
+                    if !canonical.starts_with(&root.canonical) {
+                        return Err(escape_error(root_name, relative, "resolves outside root"));
+                    }
+                }
+                Err(e) if e.kind() == std::io::ErrorKind::NotFound => break,
+                Err(e) => {
+                    return Err(AppError::new(
+                        ErrorCode::IoError,
+                        format!("cannot inspect '{relative}' in root '{root_name}': {e}"),
+                    ));
+                }
+            }
+        }
+
+        Ok(ResolvedPath {
+            display_path: display_path(&joined),
+            canonical: joined,
+            writable: root.writable,
+            label: root.label.clone(),
+            root: root.canonical.clone(),
+            root_name: root.label.clone(),
+            relative_path: Some(rel),
+        })
+    }
+
+    /// Relative path (forward slashes) of a canonical path inside its most
+    /// specific named root.
+    pub fn relative_for_canonical(&self, canonical: &Path) -> Option<(String, String)> {
+        let root = self
+            .roots
+            .iter()
+            .filter(|root| canonical.starts_with(&root.canonical))
+            .max_by_key(|root| root.canonical.as_os_str().len())?;
+        let rel = Self::relative_of(&root.canonical, canonical)?;
+        Some((root.label.clone().unwrap_or_default(), rel))
     }
 
     pub fn root_strings(&self) -> Vec<String> {
@@ -179,15 +418,22 @@ impl PathPolicy {
             })));
         }
         // Use the most specific matching root for label purposes, but a path is
-        // writable when any matching root grants write access.
+        // writable when any matching root grants write access. The `vanilla`
+        // root is always read-only, even if another root contains it.
         matching.sort_by_key(|r| std::cmp::Reverse(r.canonical.as_os_str().len()));
-        let writable = matching.iter().any(|r| r.writable);
+        let writable = if matching[0].label.as_deref() == Some("vanilla") {
+            false
+        } else {
+            matching.iter().any(|r| r.writable)
+        };
         let label = matching
             .iter()
             .find(|r| r.writable)
             .or_else(|| matching.first())
             .and_then(|r| r.label.clone());
         let root = matching[0].canonical.clone();
+        let root_name = matching[0].label.clone();
+        let relative_path = Self::relative_of(&root, &canonical);
 
         Ok(ResolvedPath {
             display_path: display_path(&canonical),
@@ -195,6 +441,8 @@ impl PathPolicy {
             writable,
             label,
             root,
+            root_name,
+            relative_path,
         })
     }
 
@@ -205,15 +453,78 @@ impl PathPolicy {
     }
 
     pub fn is_writable(&self, canonical: &Path) -> bool {
-        self.roots
+        let mut matching: Vec<&ResolvedRoot> = self
+            .roots
             .iter()
-            .any(|root| root.writable && canonical.starts_with(&root.canonical))
+            .filter(|root| canonical.starts_with(&root.canonical))
+            .collect();
+        matching.sort_by_key(|r| std::cmp::Reverse(r.canonical.as_os_str().len()));
+        if matching.first().and_then(|r| r.label.as_deref()) == Some("vanilla") {
+            return false;
+        }
+        matching.iter().any(|root| root.writable)
     }
 }
 
 enum PathExpectation {
     File,
     Directory,
+}
+
+fn escape_error(root_name: &str, relative: &str, reason: &str) -> AppError {
+    AppError::new(
+        ErrorCode::PathOutsideRoot,
+        format!("path '{relative}' in root '{root_name}' is rejected: {reason}"),
+    )
+    .with_details(serde_json::json!({
+        "root": root_name,
+        "relative_path": relative,
+        "reason": reason,
+    }))
+}
+
+/// Validate and normalize a root-relative path. Backslashes are accepted as
+/// separators, `.` and empty components are ignored, and `..`, absolute paths
+/// and drive/root prefixes are rejected.
+pub fn normalize_relative_path(input: &str) -> Result<String, AppError> {
+    let trimmed = input.trim();
+    if trimmed.contains('\0') {
+        return Err(AppError::new(
+            ErrorCode::PathOutsideRoot,
+            "path must not contain NUL bytes",
+        ));
+    }
+    if trimmed.starts_with('/') || trimmed.starts_with('\\') {
+        return Err(AppError::new(
+            ErrorCode::PathOutsideRoot,
+            format!("path '{input}' must be relative to a root"),
+        )
+        .with_details(serde_json::json!({ "reason": "absolute_path" })));
+    }
+    let mut segments: Vec<&str> = Vec::new();
+    for segment in trimmed.split(['/', '\\']) {
+        match segment {
+            "" | "." => continue,
+            ".." => {
+                return Err(AppError::new(
+                    ErrorCode::PathOutsideRoot,
+                    format!("path '{input}' contains a parent-directory traversal ('..')"),
+                )
+                .with_details(serde_json::json!({ "reason": "path_traversal" })));
+            }
+            other => {
+                if other.contains(':') {
+                    return Err(AppError::new(
+                        ErrorCode::PathOutsideRoot,
+                        format!("path '{input}' contains a drive or stream prefix"),
+                    )
+                    .with_details(serde_json::json!({ "reason": "drive_prefix" })));
+                }
+                segments.push(other);
+            }
+        }
+    }
+    Ok(segments.join("/"))
 }
 
 /// Remove the Windows verbatim path prefix for readable JSON output.

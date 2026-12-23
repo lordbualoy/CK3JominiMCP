@@ -1,6 +1,7 @@
 //! Server configuration and allowed filesystem roots.
 
 use serde::{Deserialize, Serialize};
+use std::collections::BTreeMap;
 use std::path::{Path, PathBuf};
 
 /// One configured allowed directory.
@@ -11,8 +12,111 @@ pub struct AllowedDirConfig {
     /// normal mod directories. Vanilla game directories should be `false`.
     #[serde(default = "default_true")]
     pub writable: bool,
+    /// Explicit read-only flag accepted as an alias for `!writable`. When
+    /// present this takes precedence over `writable`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub read_only: Option<bool>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub label: Option<String>,
+}
+
+impl AllowedDirConfig {
+    /// Effective writability, forcing the `vanilla` root to be read-only.
+    pub fn is_writable(&self) -> bool {
+        if self.label.as_deref() == Some("vanilla") {
+            return false;
+        }
+        match self.read_only {
+            Some(read_only) => !read_only,
+            None => self.writable,
+        }
+    }
+}
+
+/// One named root in the `roots` section of the configuration.
+#[derive(Debug, Clone, Serialize, PartialEq, Eq)]
+pub struct RootConfig {
+    pub path: PathBuf,
+    /// When true the root is never written to. `vanilla` is always read-only.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub read_only: Option<bool>,
+    /// Compatibility alias for `!read_only`.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub writable: Option<bool>,
+}
+
+impl<'de> Deserialize<'de> for RootConfig {
+    fn deserialize<D>(deserializer: D) -> Result<Self, D::Error>
+    where
+        D: serde::Deserializer<'de>,
+    {
+        #[derive(Deserialize)]
+        #[serde(untagged)]
+        enum Repr {
+            Path(PathBuf),
+            Object {
+                path: PathBuf,
+                #[serde(default)]
+                read_only: Option<bool>,
+                #[serde(default)]
+                writable: Option<bool>,
+            },
+        }
+        Ok(match Repr::deserialize(deserializer)? {
+            Repr::Path(path) => RootConfig {
+                path,
+                read_only: None,
+                writable: None,
+            },
+            Repr::Object {
+                path,
+                read_only,
+                writable,
+            } => RootConfig {
+                path,
+                read_only,
+                writable,
+            },
+        })
+    }
+}
+
+impl RootConfig {
+    pub fn is_writable(&self, name: &str) -> bool {
+        if name == "vanilla" {
+            return false;
+        }
+        match self.read_only {
+            Some(read_only) => !read_only,
+            None => self.writable.unwrap_or(true),
+        }
+    }
+}
+
+/// Maps relative paths from one named root to another.
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+pub struct RootMapping {
+    #[serde(alias = "from", alias = "source")]
+    pub source_root: String,
+    #[serde(alias = "to", alias = "destination")]
+    pub destination_root: String,
+    #[serde(default = "default_true")]
+    pub preserve_relative_paths: bool,
+}
+
+pub fn default_root_mappings() -> Vec<RootMapping> {
+    vec![
+        RootMapping {
+            source_root: "vanilla".to_string(),
+            destination_root: "mod".to_string(),
+            preserve_relative_paths: true,
+        },
+        RootMapping {
+            source_root: "mod".to_string(),
+            destination_root: "modded_vanilla".to_string(),
+            preserve_relative_paths: true,
+        },
+    ]
 }
 
 /// Server configuration. All fields have documented defaults.
@@ -20,6 +124,12 @@ pub struct AllowedDirConfig {
 pub struct Config {
     #[serde(default)]
     pub allowed_dirs: Vec<AllowedDirConfig>,
+    /// Named roots (`vanilla`, `mod`, `modded_vanilla`).
+    #[serde(default)]
+    pub roots: BTreeMap<String, RootConfig>,
+    /// Root-to-root path transfer mappings.
+    #[serde(default = "default_root_mappings")]
+    pub root_mappings: Vec<RootMapping>,
     /// Maximum number of documents held in the session cache (default 32).
     #[serde(default = "default_max_open_documents")]
     pub max_open_documents: usize,
@@ -66,6 +176,8 @@ impl Default for Config {
     fn default() -> Self {
         Self {
             allowed_dirs: Vec::new(),
+            roots: BTreeMap::new(),
+            root_mappings: default_root_mappings(),
             max_open_documents: default_max_open_documents(),
             max_total_cache_bytes: default_max_total_cache_bytes(),
             idle_expiration_secs: default_idle_expiration_secs(),
@@ -83,10 +195,89 @@ impl Config {
             allowed_dirs: vec![AllowedDirConfig {
                 path: path.into(),
                 writable,
+                read_only: None,
                 label: None,
             }],
             ..Self::default()
         }
+    }
+
+    /// A configuration with the three standard named roots.
+    pub fn for_named_roots(
+        vanilla: impl Into<PathBuf>,
+        mod_dir: impl Into<PathBuf>,
+        modded_vanilla: impl Into<PathBuf>,
+    ) -> Self {
+        let mut roots = BTreeMap::new();
+        roots.insert(
+            "vanilla".to_string(),
+            RootConfig {
+                path: vanilla.into(),
+                read_only: Some(true),
+                writable: None,
+            },
+        );
+        roots.insert(
+            "mod".to_string(),
+            RootConfig {
+                path: mod_dir.into(),
+                read_only: Some(false),
+                writable: None,
+            },
+        );
+        roots.insert(
+            "modded_vanilla".to_string(),
+            RootConfig {
+                path: modded_vanilla.into(),
+                read_only: Some(false),
+                writable: None,
+            },
+        );
+        let mut config = Self {
+            roots,
+            ..Self::default()
+        };
+        config.normalize_roots();
+        config
+    }
+
+    /// Fold `roots` into `allowed_dirs` so the path policy and legacy tools
+    /// share one root table. Safe to call multiple times.
+    pub fn normalize_roots(&mut self) {
+        let named: Vec<(String, RootConfig)> = self
+            .roots
+            .iter()
+            .map(|(name, root)| (name.clone(), root.clone()))
+            .collect();
+        for (name, root) in named {
+            if self
+                .allowed_dirs
+                .iter()
+                .any(|dir| dir.label.as_deref() == Some(name.as_str()))
+            {
+                continue;
+            }
+            let writable = root.is_writable(&name);
+            self.allowed_dirs.push(AllowedDirConfig {
+                path: root.path,
+                writable,
+                read_only: Some(!writable),
+                label: Some(name),
+            });
+        }
+    }
+
+    /// Find the configured mapping for a source root, preferring an explicit
+    /// destination when given.
+    pub fn find_mapping(
+        &self,
+        source_root: &str,
+        destination_root: Option<&str>,
+    ) -> Option<&RootMapping> {
+        self.root_mappings.iter().find(|mapping| {
+            mapping.source_root == source_root
+                && destination_root.is_none_or(|dest| mapping.destination_root == dest)
+        })
     }
 
     /// Load configuration from a JSON config file (optional), environment
@@ -134,6 +325,7 @@ impl Config {
                 config.allowed_dirs.push(AllowedDirConfig {
                     path: dir,
                     writable: true,
+                    read_only: None,
                     label: None,
                 });
             }
@@ -143,6 +335,7 @@ impl Config {
                 config.allowed_dirs.push(AllowedDirConfig {
                     path: dir,
                     writable: true,
+                    read_only: None,
                     label: Some("mod".to_string()),
                 });
             }
@@ -152,18 +345,30 @@ impl Config {
                 config.allowed_dirs.push(AllowedDirConfig {
                     path: dir,
                     writable: false,
+                    read_only: None,
                     label: Some("readonly".to_string()),
                 });
             }
         }
         if let Some(dir) = std::env::var_os("CK3_MCP_VANILLA_DIR") {
-            let allow_write = env_truthy("CK3_MCP_ALLOW_VANILLA_WRITE");
+            let _allow_write = env_truthy("CK3_MCP_ALLOW_VANILLA_WRITE");
             config.allowed_dirs.push(AllowedDirConfig {
                 path: PathBuf::from(dir),
-                writable: allow_write,
+                writable: false,
+                read_only: Some(true),
                 label: Some("vanilla".to_string()),
             });
         }
+        if let Some(dir) = std::env::var_os("CK3_MCP_MODDED_VANILLA_DIR") {
+            config.allowed_dirs.push(AllowedDirConfig {
+                path: PathBuf::from(dir),
+                writable: true,
+                read_only: None,
+                label: Some("modded_vanilla".to_string()),
+            });
+        }
+
+        config.normalize_roots();
 
         if config.allowed_dirs.is_empty() {
             let cwd = std::env::current_dir()
@@ -171,6 +376,7 @@ impl Config {
             config.allowed_dirs.push(AllowedDirConfig {
                 path: cwd,
                 writable: true,
+                read_only: None,
                 label: Some("working_directory".to_string()),
             });
         }

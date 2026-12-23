@@ -577,6 +577,10 @@ fn get_source_range_targets_entries_blocks_and_respects_include_text() {
             entry_id: Some("root/example.0001/trigger/age".into()),
             block_path: None,
             include_text: None,
+            start: None,
+            end: None,
+            selector: None,
+            version: None,
         },
     );
     let entry_data = ok(&entry);
@@ -598,6 +602,10 @@ fn get_source_range_targets_entries_blocks_and_respects_include_text() {
             entry_id: Some("root/example.0001/trigger/age".into()),
             block_path: None,
             include_text: Some(false),
+            start: None,
+            end: None,
+            selector: None,
+            version: None,
         },
     );
     let no_text_data = ok(&no_text);
@@ -613,6 +621,10 @@ fn get_source_range_targets_entries_blocks_and_respects_include_text() {
             entry_id: None,
             block_path: Some(vec!["example.0001".into(), "trigger".into()]),
             include_text: None,
+            start: None,
+            end: None,
+            selector: None,
+            version: None,
         },
     );
     let block_data = ok(&block);
@@ -636,6 +648,10 @@ fn get_source_range_targets_entries_blocks_and_respects_include_text() {
             entry_id: None,
             block_path: None,
             include_text: None,
+            start: None,
+            end: None,
+            selector: None,
+            version: None,
         },
     );
     let root_data = ok(&root);
@@ -654,6 +670,10 @@ fn get_source_range_targets_entries_blocks_and_respects_include_text() {
             entry_id: Some("root/namespace".into()),
             block_path: Some(vec![]),
             include_text: None,
+            start: None,
+            end: None,
+            selector: None,
+            version: None,
         },
     );
     fail(&both, "INVALID_PARAMS");
@@ -665,6 +685,10 @@ fn get_source_range_targets_entries_blocks_and_respects_include_text() {
             entry_id: Some("root/missing".into()),
             block_path: None,
             include_text: None,
+            start: None,
+            end: None,
+            selector: None,
+            version: None,
         },
     );
     let details = fail(&missing_entry, "ENTRY_NOT_FOUND");
@@ -678,6 +702,10 @@ fn get_source_range_targets_entries_blocks_and_respects_include_text() {
             entry_id: None,
             block_path: Some(vec!["example.0001".into(), "missing".into()]),
             include_text: None,
+            start: None,
+            end: None,
+            selector: None,
+            version: None,
         },
     );
     fail(&missing_block, "PATH_NOT_FOUND");
@@ -689,6 +717,10 @@ fn get_source_range_targets_entries_blocks_and_respects_include_text() {
             entry_id: None,
             block_path: None,
             include_text: None,
+            start: None,
+            end: None,
+            selector: None,
+            version: None,
         },
     );
     fail(&missing_doc, "DOCUMENT_NOT_FOUND");

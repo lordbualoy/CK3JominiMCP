@@ -347,6 +347,33 @@ fn top_level_diff(
 // Entry point
 // ----------------------------------------------------------------------
 
+/// Compare two already-parsed entries structurally, returning equality, a
+/// bounded list of differences, a truncation flag and the top-level summary.
+pub(crate) fn compare_states_entries(
+    state_a: &ParsedState,
+    state_b: &ParsedState,
+    entry_a: &str,
+    entry_b: &str,
+    max_differences: usize,
+) -> Result<(bool, Vec<StructuralDifference>, bool, TopLevelDiff), AppError> {
+    let resolved_a = resolve_entry(state_a, entry_a)?;
+    let resolved_b = resolve_entry(state_b, entry_b)?;
+    let canonical_a = canonical_item(&resolved_a.item);
+    let canonical_b = canonical_item(&resolved_b.item);
+    let equal = canonical_a == canonical_b;
+    let limit = max_differences.saturating_add(1);
+    let mut differences = Vec::new();
+    collect_differences(&canonical_a, &canonical_b, "", &mut differences, limit);
+    let truncated = differences.len() > max_differences;
+    if truncated {
+        differences.truncate(max_differences);
+    }
+    let ordered_a = ordered_block_items(state_a, &resolved_a);
+    let ordered_b = ordered_block_items(state_b, &resolved_b);
+    let top_level = top_level_diff(ordered_a.as_deref(), ordered_b.as_deref());
+    Ok((equal, differences, truncated, top_level))
+}
+
 #[allow(clippy::too_many_arguments)]
 fn build_compare(
     state_a: &ParsedState,

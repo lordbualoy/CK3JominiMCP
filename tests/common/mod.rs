@@ -115,6 +115,7 @@ pub fn call_open(manager: &DocumentManager, path: &str) -> ToolResponse {
         manager,
         &OpenDocumentArgs {
             path: path.to_string(),
+            root: None,
             read_only: None,
         },
     )
@@ -125,6 +126,7 @@ pub fn call_open_ro(manager: &DocumentManager, path: &str, read_only: bool) -> T
         manager,
         &OpenDocumentArgs {
             path: path.to_string(),
+            root: None,
             read_only: Some(read_only),
         },
     )
@@ -200,6 +202,10 @@ pub fn call_source_range_entry(
             entry_id: Some(entry_id.to_string()),
             block_path: None,
             include_text: None,
+            start: None,
+            end: None,
+            selector: None,
+            version: None,
         },
     )
 }

@@ -19,6 +19,10 @@ fn root_text(manager: &DocumentManager, document_id: &str) -> String {
             entry_id: None,
             block_path: None,
             include_text: None,
+            start: None,
+            end: None,
+            selector: None,
+            version: None,
         },
     );
     ok(&response)["text"].as_str().unwrap().to_string()
@@ -66,6 +70,7 @@ fn limits_manager(
         allowed_dirs: vec![AllowedDirConfig {
             path: temp.path().to_path_buf(),
             writable: true,
+            read_only: None,
             label: Some("test".to_string()),
         }],
         max_open_documents,
@@ -477,6 +482,7 @@ fn manager_configuration_requires_existing_directories_and_parses_defaults() {
         allowed_dirs: vec![AllowedDirConfig {
             path: missing,
             writable: true,
+            read_only: None,
             label: None,
         }],
         ..Config::default()
@@ -492,6 +498,7 @@ fn manager_configuration_requires_existing_directories_and_parses_defaults() {
         allowed_dirs: vec![AllowedDirConfig {
             path: file_path.into(),
             writable: true,
+            read_only: None,
             label: None,
         }],
         ..Config::default()
@@ -645,6 +652,7 @@ fn lru_evicts_clean_documents_and_cache_stats_match_configuration() {
         allowed_dirs: vec![AllowedDirConfig {
             path: temp.path().to_path_buf(),
             writable: true,
+            read_only: None,
             label: None,
         }],
         max_open_documents: 2,

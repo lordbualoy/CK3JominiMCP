@@ -438,6 +438,18 @@ pub struct GetSourceRangeArgs {
     /// Include the exact source text (default true).
     #[serde(default)]
     pub include_text: Option<bool>,
+    /// Exact source range start byte offset (requires `end`).
+    #[serde(default)]
+    pub start: Option<usize>,
+    /// Exact source range end byte offset, exclusive (requires `start`).
+    #[serde(default)]
+    pub end: Option<usize>,
+    /// Select a top-level entry by stable `{key, occurrence}` selector.
+    #[serde(default)]
+    pub selector: Option<crate::entry_ops::EntrySelector>,
+    /// Optional expected version; mismatches return STALE_SOURCE_RANGE.
+    #[serde(default)]
+    pub version: Option<u64>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -448,6 +460,8 @@ pub struct SourceRangeData {
     pub block_path: Option<Vec<String>>,
     pub range: RangeJson,
     pub source_length: usize,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub version: Option<u64>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub text: Option<String>,
     #[serde(skip_serializing_if = "Option::is_none")]
@@ -463,10 +477,92 @@ pub fn get_source_range(
             "specify at most one of entry_id and block_path",
         ));
     }
+    let has_exact = args.start.is_some() || args.end.is_some();
+    let target_count = usize::from(args.entry_id.is_some())
+        + usize::from(args.block_path.is_some())
+        + usize::from(args.selector.is_some())
+        + usize::from(has_exact);
+    if target_count > 1 {
+        return Err(AppError::invalid_params(
+            "specify only one target: entry_id, block_path, selector or start/end",
+        ));
+    }
     let include_text = args.include_text.unwrap_or(true);
     manager.with_document_read(&args.document_id, |session| {
         let state = &session.state;
-        let (entry_id, block_path, range) = if let Some(entry_id) = args.entry_id.as_deref() {
+        if let Some(expected) = args.version
+            && expected != session.version
+        {
+            return Err(AppError::new(
+                crate::mcp::errors::ErrorCode::StaleSourceRange,
+                format!(
+                    "document '{}' is at version {} but the request expected version {}",
+                    session.document_id, session.version, expected
+                ),
+            )
+            .with_details(serde_json::json!({
+                "expected_version": expected,
+                "current_version": session.version,
+                "document_id": session.document_id,
+                "version": session.version,
+                "path": session.display_path,
+            }))
+            .with_document_meta(
+                &session.document_id,
+                session.version,
+                &session.display_path,
+            ));
+        }
+        let (entry_id, block_path, range) = if has_exact {
+            let (Some(start), Some(end)) = (args.start, args.end) else {
+                return Err(AppError::new(
+                    crate::mcp::errors::ErrorCode::InvalidSourceRange,
+                    "both start and end are required for an exact source range",
+                )
+                .with_details(serde_json::json!({
+                    "start": args.start,
+                    "end": args.end,
+                    "source_length": state.source.len(),
+                }))
+                .with_document_meta(
+                    &session.document_id,
+                    session.version,
+                    &session.display_path,
+                ));
+            };
+            if start > end || end > state.source.len() {
+                return Err(AppError::new(
+                    crate::mcp::errors::ErrorCode::InvalidSourceRange,
+                    format!(
+                        "source range {start}..{end} is invalid for document '{}' of length {}",
+                        session.document_id,
+                        state.source.len()
+                    ),
+                )
+                .with_details(serde_json::json!({
+                    "start": start,
+                    "end": end,
+                    "source_length": state.source.len(),
+                }))
+                .with_document_meta(
+                    &session.document_id,
+                    session.version,
+                    &session.display_path,
+                ));
+            }
+            let range = offset_range_json(state.source.as_ref(), &state.line_index, start, end);
+            (None, None, range)
+        } else if let Some(selector) = &args.selector {
+            let selected =
+                crate::entry_ops::resolve_top_level_selector(state, selector).map_err(|error| {
+                    error.with_document_meta(
+                        &session.document_id,
+                        session.version,
+                        &session.display_path,
+                    )
+                })?;
+            (Some(selected.entry_id), None, selected.range)
+        } else if let Some(entry_id) = args.entry_id.as_deref() {
             let resolved = resolve_entry(state, entry_id).map_err(|error| {
                 error.with_document_meta(
                     &session.document_id,
@@ -506,6 +602,7 @@ pub fn get_source_range(
             block_path,
             range,
             source_length: state.source.len(),
+            version: Some(session.version),
             text,
             text_truncated,
         })

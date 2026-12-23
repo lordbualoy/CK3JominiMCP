@@ -8,11 +8,13 @@ use crate::config::Config;
 use crate::document::cache::{CacheStats, DocumentEntry, Registry, now_ms};
 use crate::document::session::{
     CachedSource, CloseResult, DirtyDocumentWarning, DiscardResult, DocumentSession,
-    DocumentStatus, OpenDocumentResult, ReloadResult, SaveResult,
+    DocumentStatus, OpenDocumentResult, ReloadResult, SaveResult, SourceEditResult,
 };
 use crate::editor::operations::EditOperation;
 use crate::editor::transactions::{ApplyResult, PreparedEditResult, PreviewResult};
+use crate::filesystem::paths::ResolvedPath;
 use crate::filesystem::paths::{PathPolicy, display_path};
+use crate::filesystem::storage::atomic_write;
 use crate::filesystem::storage::{hash_bytes, read_file_limited};
 use crate::log_info;
 use crate::mcp::errors::{AppError, ErrorCode};
@@ -21,6 +23,9 @@ use chrono::Utc;
 use std::path::Path;
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, PoisonError, RwLock, TryLockError};
+
+/// Source bytes plus optional open document id/version and a location label.
+pub type SourceBytesResult = (Arc<[u8]>, Option<String>, Option<u64>, String);
 
 /// Default context lines shown by `preview_edit` when none is requested.
 pub const DEFAULT_PREVIEW_CONTEXT_LINES: usize = 3;
@@ -32,6 +37,7 @@ struct ManagerInner {
     config: Config,
     registry: RwLock<Registry>,
     next_document_seq: AtomicU64,
+    stitch_runs: std::sync::Mutex<Vec<crate::stitch::StitchManifest>>,
 }
 
 /// Handle to the persistent in-memory document cache.
@@ -43,7 +49,8 @@ pub struct DocumentManager {
 impl DocumentManager {
     /// Build a manager from configuration. Fails if an allowed directory does
     /// not exist or is not a directory.
-    pub fn new(config: Config) -> Result<Self, String> {
+    pub fn new(mut config: Config) -> Result<Self, String> {
+        config.normalize_roots();
         let policy = PathPolicy::from_config(&config)?;
         Ok(Self {
             inner: Arc::new(ManagerInner {
@@ -51,6 +58,7 @@ impl DocumentManager {
                 config,
                 registry: RwLock::new(Registry::new()),
                 next_document_seq: AtomicU64::new(0),
+                stitch_runs: std::sync::Mutex::new(Vec::new()),
             }),
         })
     }
@@ -182,6 +190,29 @@ impl DocumentManager {
         read_only: Option<bool>,
     ) -> Result<OpenDocumentResult, AppError> {
         let resolved = self.inner.policy.resolve_file(path)?;
+        self.open_resolved(resolved, read_only)
+    }
+
+    /// Open a document addressed by configured root name and root-relative
+    /// path (`root` + `common/traits/00_traits.txt`).
+    pub fn open_document_in_root(
+        &self,
+        root: &str,
+        relative_path: &str,
+        read_only: Option<bool>,
+    ) -> Result<OpenDocumentResult, AppError> {
+        let resolved = self
+            .inner
+            .policy
+            .resolve_file_in_root(root, relative_path)?;
+        self.open_resolved(resolved, read_only)
+    }
+
+    fn open_resolved(
+        &self,
+        resolved: ResolvedPath,
+        read_only: Option<bool>,
+    ) -> Result<OpenDocumentResult, AppError> {
         if let Some(existing) = self.open_if_present(&resolved.canonical)? {
             return Ok(existing);
         }
@@ -262,6 +293,210 @@ impl DocumentManager {
             resolved.display_path
         );
         Ok(result)
+    }
+
+    /// Open an already-written file at a canonical destination path using its
+    /// most specific configured root metadata.
+    pub fn open_absolute(
+        &self,
+        path: &str,
+        read_only: Option<bool>,
+    ) -> Result<OpenDocumentResult, AppError> {
+        self.open_document(path, read_only)
+    }
+
+    /// Create a new document under a writable named root. Existing files are
+    /// rejected unless `overwrite` is true.
+    pub fn create_document(
+        &self,
+        root: &str,
+        relative_path: &str,
+        overwrite: bool,
+        initial_content: Option<&[u8]>,
+    ) -> Result<OpenDocumentResult, AppError> {
+        let root_cfg = self.inner.policy.root_by_name(root)?.clone();
+        if !root_cfg.writable {
+            return Err(AppError::new(
+                ErrorCode::RootReadOnly,
+                format!("root '{root}' is read-only and cannot be written to"),
+            )
+            .with_details(serde_json::json!({ "root": root })));
+        }
+        let resolved = self
+            .inner
+            .policy
+            .resolve_new_in_root(root, relative_path, false)?;
+        if resolved.canonical.exists() && !overwrite {
+            return Err(AppError::new(
+                ErrorCode::FileAlreadyExists,
+                format!(
+                    "file '{}' already exists in root '{}'",
+                    resolved.relative_path.as_deref().unwrap_or(relative_path),
+                    root
+                ),
+            )
+            .with_details(serde_json::json!({
+                "root": root,
+                "relative_path": resolved.relative_path,
+                "path": resolved.relative_path,
+            })));
+        }
+        if let Some(parent) = resolved.canonical.parent()
+            && !parent.exists()
+        {
+            std::fs::create_dir_all(parent).map_err(|error| {
+                AppError::new(
+                    ErrorCode::WriteFailed,
+                    format!(
+                        "failed to create parent directories for '{}' in root '{}': {error}",
+                        resolved.relative_path.as_deref().unwrap_or(relative_path),
+                        root
+                    ),
+                )
+                .with_details(serde_json::json!({ "root": root }))
+            })?;
+        }
+        let content = initial_content.unwrap_or(b"");
+        if resolved.canonical.exists() && overwrite {
+            // Never silently throw away unsaved in-memory edits of an open
+            // document. Check this before touching the file on disk.
+            if let Some(existing) = self.open_if_present(&resolved.canonical)?
+                && self
+                    .cached_source_for_path(&resolved.canonical)
+                    .is_some_and(|cached| cached.dirty)
+            {
+                return Err(AppError::new(
+                    ErrorCode::DocumentDirty,
+                    format!(
+                        "document '{}' has unsaved changes; save, discard or close it before overwriting its file",
+                        existing.document_id
+                    ),
+                )
+                .with_details(serde_json::json!({
+                    "root": root,
+                    "relative_path": resolved.relative_path,
+                    "dirty": true,
+                }))
+                .with_document_meta(&existing.document_id, existing.version, &existing.path));
+            }
+            atomic_write(&resolved.canonical, content).map_err(|error| {
+                AppError::new(ErrorCode::WriteFailed, error.message).with_details(
+                    serde_json::json!({
+                        "root": root,
+                        "relative_path": resolved.relative_path,
+                    }),
+                )
+            })?;
+            // If the existing file is open and clean, refresh it from the
+            // overwritten contents.
+            if let Some(existing) = self.open_if_present(&resolved.canonical)?
+                && !self
+                    .cached_source_for_path(&resolved.canonical)
+                    .is_some_and(|cached| cached.dirty)
+            {
+                self.reload_document(&existing.document_id, false)?;
+                return self
+                    .get_open_result(&existing.document_id)
+                    .map(|mut result| {
+                        result.already_open = true;
+                        result
+                    });
+            }
+        } else {
+            use std::io::Write;
+            let mut file = std::fs::OpenOptions::new()
+                .write(true)
+                .create_new(true)
+                .open(&resolved.canonical)
+                .map_err(|error| {
+                    if error.kind() == std::io::ErrorKind::AlreadyExists {
+                        AppError::new(
+                            ErrorCode::FileAlreadyExists,
+                            format!(
+                                "file '{}' already exists in root '{}'",
+                                resolved.relative_path.as_deref().unwrap_or(relative_path),
+                                root
+                            ),
+                        )
+                        .with_details(serde_json::json!({
+                            "root": root,
+                            "relative_path": resolved.relative_path,
+                            "path": resolved.relative_path,
+                        }))
+                    } else {
+                        AppError::new(
+                            ErrorCode::WriteFailed,
+                            format!(
+                                "failed to create '{}' in root '{}': {error}",
+                                resolved.relative_path.as_deref().unwrap_or(relative_path),
+                                root
+                            ),
+                        )
+                        .with_details(serde_json::json!({
+                            "root": root,
+                            "relative_path": resolved.relative_path,
+                        }))
+                    }
+                })?;
+            if !content.is_empty() {
+                file.write_all(content).map_err(|error| {
+                    AppError::new(
+                        ErrorCode::WriteFailed,
+                        format!(
+                            "failed to write '{}' in root '{}': {error}",
+                            resolved.relative_path.as_deref().unwrap_or(relative_path),
+                            root
+                        ),
+                    )
+                })?;
+            }
+            let _ = file.sync_all();
+        }
+        self.open_resolved(resolved, Some(false))
+    }
+
+    fn get_open_result(&self, id: &str) -> Result<OpenDocumentResult, AppError> {
+        let entry = self.get_entry(id)?;
+        let guard = entry.session.read().unwrap_or_else(PoisonError::into_inner);
+        Ok(guard.open_result(true))
+    }
+
+    /// Open or create a destination file for entry operations. Returns the
+    /// document id.
+    pub fn open_or_create_in_root(
+        &self,
+        root: &str,
+        relative_path: &str,
+        allow_create: bool,
+        initial_content: Option<&[u8]>,
+    ) -> Result<String, AppError> {
+        let resolved = self
+            .inner
+            .policy
+            .resolve_new_in_root(root, relative_path, false)?;
+        if resolved.canonical.exists() {
+            return Ok(self
+                .open_document_in_root(root, relative_path, None)?
+                .document_id);
+        }
+        if !allow_create {
+            return Err(AppError::new(
+                ErrorCode::PathNotFound,
+                format!(
+                    "'{}' does not exist in root '{}'; pass create_if_missing=true to create it",
+                    resolved.relative_path.as_deref().unwrap_or(relative_path),
+                    root
+                ),
+            )
+            .with_details(serde_json::json!({
+                "root": root,
+                "relative_path": resolved.relative_path,
+                "path": resolved.relative_path,
+            })));
+        }
+        Ok(self
+            .create_document(root, relative_path, false, initial_content)?
+            .document_id)
     }
 
     /// Close a document, refusing to discard unsaved changes without explicit
@@ -784,6 +1019,170 @@ impl DocumentManager {
         })
     }
 
+    // ------------------------------------------------------------------
+    // Exact source edits, listing and root helpers
+    // ------------------------------------------------------------------
+
+    /// Apply an exact source byte replacement to an open document in memory.
+    pub fn apply_source_edit(
+        &self,
+        id: &str,
+        start: usize,
+        end: usize,
+        replacement: &[u8],
+        expected_version: Option<u64>,
+    ) -> Result<SourceEditResult, AppError> {
+        self.with_document_write(id, |session| {
+            session
+                .apply_source_replace(start, end, replacement, expected_version, Utc::now())
+                .map_err(|error| {
+                    error.with_document_meta(
+                        &session.document_id,
+                        session.version,
+                        &session.display_path,
+                    )
+                })
+        })
+    }
+
+    /// All currently open documents with their live status flags.
+    pub fn list_open_documents(&self) -> Vec<OpenDocumentSummary> {
+        let snapshot: Vec<(String, Arc<DocumentEntry>)> = {
+            let registry = self.registry_read();
+            registry
+                .entries
+                .iter()
+                .map(|(id, entry)| (id.clone(), entry.clone()))
+                .collect()
+        };
+        let mut out = Vec::new();
+        for (id, entry) in snapshot {
+            let guard = entry.session.read().unwrap_or_else(PoisonError::into_inner);
+            let disk = guard.disk_state();
+            out.push(OpenDocumentSummary {
+                document_id: id,
+                root: guard
+                    .root_name
+                    .clone()
+                    .unwrap_or_else(|| display_path(&guard.root)),
+                root_name: guard.root_name.clone(),
+                relative_path: guard.relative_path.clone(),
+                path: guard.display_path.clone(),
+                dirty: guard.dirty,
+                parse_status: guard.parse_status().to_string(),
+                stale: disk.stale,
+                version: guard.version,
+                read_only: guard.read_only,
+                top_level_entry_count: guard.top_level_entry_count(),
+            });
+        }
+        out.sort_by(|a, b| a.document_id.cmp(&b.document_id));
+        out
+    }
+
+    /// Refresh an open, clean document after the file was rewritten outside the
+    /// normal save path (for example by stitching). Returns true if the file
+    /// was open and updated. Dirty open documents are never overwritten.
+    pub fn sync_open_after_external_write(
+        &self,
+        canonical: &Path,
+        bytes: &[u8],
+    ) -> Result<bool, AppError> {
+        let found = {
+            let registry = self.registry_read();
+            registry.by_path.get(canonical).and_then(|id| {
+                registry
+                    .entries
+                    .get(id)
+                    .cloned()
+                    .map(|entry| (id.clone(), entry))
+            })
+        };
+        let Some((id, entry)) = found else {
+            return Ok(false);
+        };
+        let mut guard = entry
+            .session
+            .write()
+            .unwrap_or_else(PoisonError::into_inner);
+        if !self.verify_registered(&id, &entry) {
+            return Ok(false);
+        }
+        if guard.dirty {
+            return Err(AppError::new(
+                ErrorCode::DocumentDirty,
+                format!(
+                    "document '{}' has unsaved changes and cannot be refreshed from disk",
+                    guard.document_id
+                ),
+            )
+            .with_document_meta(&guard.document_id, guard.version, &guard.display_path));
+        }
+        let state = ParsedState::parse(bytes.to_vec());
+        guard.reload_with(state, Utc::now());
+        entry.set_estimated_bytes(guard.estimated_memory_bytes);
+        Ok(true)
+    }
+
+    /// Get the current in-memory source for an open document addressed by its
+    /// canonical path, or read it from disk. Does not add the file to the
+    /// document cache.
+    pub fn source_bytes_for_canonical(
+        &self,
+        canonical: &Path,
+    ) -> Result<SourceBytesResult, AppError> {
+        if let Some(cached) = self.cached_source_for_path(canonical) {
+            let name = self
+                .inner
+                .policy
+                .relative_for_canonical(canonical)
+                .map(|(root, _)| root)
+                .filter(|root| !root.is_empty())
+                .unwrap_or_else(|| "root".to_string());
+            let rel = self
+                .inner
+                .policy
+                .relative_for_canonical(canonical)
+                .map(|(_, rel)| rel)
+                .unwrap_or_default();
+            return Ok((
+                cached.source,
+                cached.document_id,
+                cached.version,
+                format!("{name}:{rel}"),
+            ));
+        }
+        let bytes = read_file_limited(canonical, self.inner.config.max_file_size_bytes)?;
+        Ok((
+            Arc::from(bytes.into_boxed_slice()),
+            None,
+            None,
+            String::new(),
+        ))
+    }
+
+    pub fn record_stitch_manifest(&self, manifest: crate::stitch::StitchManifest) {
+        let mut runs = self
+            .inner
+            .stitch_runs
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner);
+        runs.push(manifest);
+        // Keep a bounded history of recent runs.
+        if runs.len() > 50 {
+            let excess = runs.len() - 50;
+            runs.drain(0..excess);
+        }
+    }
+
+    pub fn stitch_runs(&self) -> Vec<crate::stitch::StitchManifest> {
+        self.inner
+            .stitch_runs
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .clone()
+    }
+
     /// Look up the cached in-memory source for a canonical path, if open.
     pub fn cached_source_for_path(&self, canonical: &Path) -> Option<CachedSource> {
         let (id, entry) = {
@@ -805,6 +1204,24 @@ impl DocumentManager {
             dirty: guard.dirty,
         })
     }
+}
+
+/// Summary row returned by `list_open_documents`.
+#[derive(Debug, Clone, serde::Serialize, serde::Deserialize)]
+pub struct OpenDocumentSummary {
+    pub document_id: String,
+    pub root: String,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub root_name: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub relative_path: Option<String>,
+    pub path: String,
+    pub dirty: bool,
+    pub parse_status: String,
+    pub stale: bool,
+    pub version: u64,
+    pub read_only: bool,
+    pub top_level_entry_count: usize,
 }
 
 /// Hash helper exposed for callers that need the hex digest of bytes.

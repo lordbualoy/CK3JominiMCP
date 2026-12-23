@@ -4,14 +4,19 @@
 pub mod errors;
 pub mod tools;
 
+use crate::diff_ops::{DiffDocumentsArgs, DiffEntriesArgs};
 use crate::document::manager::DocumentManager;
+use crate::entry_ops::{CopyEntryArgs, ReplaceEntryArgs};
 use crate::inspector::{
     CompareEntriesArgs, FindKeyArgs, GetFileOutlineArgs, GetSourceRangeArgs, InspectBlockArgs,
     InspectEntryArgs, ListFieldsArgs,
 };
+use crate::search::documents::{BatchUsageSearchArgs, SearchDocumentsArgs};
 use crate::search::{
     FindEntryReferencesArgs, GetEntryContextArgs, SearchScriptArgs, UsageSearchArgs,
 };
+use crate::source_edit::{DeleteSourceRangeArgs, InsertSourceTextArgs, ReplaceSourceRangeArgs};
+use crate::stitch::{GetStitchStatusArgs, StitchEntryArgs, StitchModDirectoryArgs};
 use crate::validator::{ParseFileArgs, ValidateModFilesArgs, ValidateSyntaxArgs};
 use errors::{AppError, ErrorCode};
 use rmcp::ServerHandler;
@@ -301,6 +306,20 @@ impl McpServer {
         tools::get_file_outline(&self.manager, &args).into_call_result()
     }
 
+    /// List top-level entries of an open document with stable selectors
+    /// `{key, occurrence}`, indices, byte/line ranges and occurrence counts.
+    #[tool(name = "list_entries")]
+    fn list_entries(&self, Parameters(args): Parameters<tools::ListEntriesArgs>) -> CallToolResult {
+        tools::list_entries(&self.manager, &args).into_call_result()
+    }
+
+    /// Inspect a top-level entry selected by stable `{key, occurrence}`
+    /// selector or entry_id, optionally walking a nested key path below it.
+    #[tool(name = "inspect_node")]
+    fn inspect_node(&self, Parameters(args): Parameters<tools::InspectNodeArgs>) -> CallToolResult {
+        tools::inspect_node(&self.manager, &args).into_call_result()
+    }
+
     /// Compare two entries, optionally across two open documents. Reports
     /// canonical structural equality, per-top-level-field differences, a
     /// bounded list of structural differences and an optional unified source
@@ -364,6 +383,27 @@ impl McpServer {
         tools::discard_changes(&self.manager, &args).into_call_result()
     }
 
+    /// Create a new CK3 script file under a writable named root and open it.
+    /// Existing files are rejected with FILE_ALREADY_EXISTS unless
+    /// overwrite=true; read-only roots return ROOT_READ_ONLY.
+    #[tool(name = "create_document")]
+    fn create_document(
+        &self,
+        Parameters(args): Parameters<tools::CreateDocumentArgs>,
+    ) -> CallToolResult {
+        tools::create_document(&self.manager, &args).into_call_result()
+    }
+
+    /// List every currently open document with its root, relative path,
+    /// version, dirty/read-only/stale flags, parse status and entry count.
+    #[tool(name = "list_open_documents")]
+    fn list_open_documents(
+        &self,
+        Parameters(args): Parameters<tools::ListOpenDocumentsArgs>,
+    ) -> CallToolResult {
+        tools::list_open_documents(&self.manager, &args).into_call_result()
+    }
+
     /// Search raw script text in exactly one scope: an open document (includes
     /// unsaved in-memory edits), a single file path, or a directory. Matches
     /// are syntax-aware: comments and quoted strings are skipped by default
@@ -413,6 +453,129 @@ impl McpServer {
         Parameters(args): Parameters<GetEntryContextArgs>,
     ) -> CallToolResult {
         tools::get_entry_context(&self.manager, &args).into_call_result()
+    }
+
+    /// Search open documents and/or files under named roots by text, entry
+    /// key, key path or scalar value. Each file is parsed at most once per
+    /// operation; matches report ranges, lines, excerpts and containing
+    /// top-level entries, grouped by file.
+    #[tool(name = "search_documents")]
+    fn search_documents(
+        &self,
+        Parameters(args): Parameters<SearchDocumentsArgs>,
+    ) -> CallToolResult {
+        tools::search_documents(&self.manager, &args).into_call_result()
+    }
+
+    /// Batch-search effect names across open documents and/or named roots,
+    /// parsing each file once and grouping matches by effect name and file.
+    #[tool(name = "find_effect_usages")]
+    fn find_effect_usages(
+        &self,
+        Parameters(args): Parameters<BatchUsageSearchArgs>,
+    ) -> CallToolResult {
+        tools::find_effect_usages(&self.manager, &args).into_call_result()
+    }
+
+    /// Batch-search trigger names across open documents and/or named roots,
+    /// parsing each file once and grouping matches by trigger name and file.
+    #[tool(name = "find_trigger_usages")]
+    fn find_trigger_usages(
+        &self,
+        Parameters(args): Parameters<BatchUsageSearchArgs>,
+    ) -> CallToolResult {
+        tools::find_trigger_usages(&self.manager, &args).into_call_result()
+    }
+
+    /// Replace an exact byte range of an open document in memory, preserving
+    /// all bytes outside the range. Reparses, rejects newly introduced syntax
+    /// errors with VALIDATION_FAILED, and bumps the version when changed.
+    #[tool(name = "replace_source_range")]
+    fn replace_source_range(
+        &self,
+        Parameters(args): Parameters<ReplaceSourceRangeArgs>,
+    ) -> CallToolResult {
+        tools::replace_source_range(&self.manager, &args).into_call_result()
+    }
+
+    /// Insert text at a byte offset of an open document in memory, preserving
+    /// all existing bytes. Reparses, validates and bumps the version.
+    #[tool(name = "insert_source_text")]
+    fn insert_source_text(
+        &self,
+        Parameters(args): Parameters<InsertSourceTextArgs>,
+    ) -> CallToolResult {
+        tools::insert_source_text(&self.manager, &args).into_call_result()
+    }
+
+    /// Delete an exact byte range from an open document in memory, preserving
+    /// all bytes outside the range. Reparses, validates and bumps the version.
+    #[tool(name = "delete_source_range")]
+    fn delete_source_range(
+        &self,
+        Parameters(args): Parameters<DeleteSourceRangeArgs>,
+    ) -> CallToolResult {
+        tools::delete_source_range(&self.manager, &args).into_call_result()
+    }
+
+    /// Copy an exact top-level entry source from a source root/file or open
+    /// document into a destination document (append, replace or fail_if_exists),
+    /// preserving every byte outside the edited range.
+    #[tool(name = "copy_entry")]
+    fn copy_entry(&self, Parameters(args): Parameters<CopyEntryArgs>) -> CallToolResult {
+        tools::copy_entry(&self.manager, &args).into_call_result()
+    }
+
+    /// Replace a destination top-level entry with the exact source of another
+    /// top-level entry, preserving every byte outside the replaced range.
+    #[tool(name = "replace_entry")]
+    fn replace_entry(&self, Parameters(args): Parameters<ReplaceEntryArgs>) -> CallToolResult {
+        tools::replace_entry(&self.manager, &args).into_call_result()
+    }
+
+    /// Stitch one top-level mod entry into the `modded_vanilla` copy, with
+    /// optional dry_run, per-file validation and an atomic write. Returns a
+    /// manifest recorded for get_stitch_status.
+    #[tool(name = "stitch_entry")]
+    fn stitch_entry(&self, Parameters(args): Parameters<StitchEntryArgs>) -> CallToolResult {
+        tools::stitch_entry(&self.manager, &args).into_call_result()
+    }
+
+    /// Stitch all supported `.txt` files under the `mod` root into the
+    /// `modded_vanilla` copy, entry-by-entry, copying mod-only files whole and
+    /// skipping unsupported file types. Dry-run and manifest are supported.
+    #[tool(name = "stitch_mod_directory")]
+    fn stitch_mod_directory(
+        &self,
+        Parameters(args): Parameters<StitchModDirectoryArgs>,
+    ) -> CallToolResult {
+        tools::stitch_mod_directory(&self.manager, &args).into_call_result()
+    }
+
+    /// Return the manifest of a recorded stitch run (latest when run_id is
+    /// omitted), including statuses, hashes, operations and summary counts.
+    #[tool(name = "get_stitch_status")]
+    fn get_stitch_status(
+        &self,
+        Parameters(args): Parameters<GetStitchStatusArgs>,
+    ) -> CallToolResult {
+        tools::get_stitch_status(&self.manager, &args).into_call_result()
+    }
+
+    /// Diff two documents (open documents or root-relative files) and return
+    /// a unified diff, line counts and changed regions annotated with
+    /// containing top-level keys.
+    #[tool(name = "diff_documents")]
+    fn diff_documents(&self, Parameters(args): Parameters<DiffDocumentsArgs>) -> CallToolResult {
+        tools::diff_documents(&self.manager, &args).into_call_result()
+    }
+
+    /// Diff two top-level entries by exact source and canonical structure,
+    /// returning source ranges, unified diff, top-level field differences and
+    /// bounded structural differences.
+    #[tool(name = "diff_entries")]
+    fn diff_entries(&self, Parameters(args): Parameters<DiffEntriesArgs>) -> CallToolResult {
+        tools::diff_entries(&self.manager, &args).into_call_result()
     }
 
     /// Validate syntax for exactly one of an open document (in-memory source

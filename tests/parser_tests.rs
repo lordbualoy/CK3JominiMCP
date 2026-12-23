@@ -101,6 +101,10 @@ fn open_is_lossless_and_returns_root_source() {
             entry_id: None,
             block_path: None,
             include_text: None,
+            start: None,
+            end: None,
+            selector: None,
+            version: None,
         },
     );
     let data = ok(&response);
